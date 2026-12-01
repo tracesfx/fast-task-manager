@@ -3,6 +3,9 @@
 //! The thread owns the `ProcessSource`, turns raw counters into rates, and
 //! publishes an immutable `Arc<Snapshot>`. Readers only ever lock long enough
 //! to clone the `Arc`, so the UI never waits on a poll.
+//!
+//! Sampling is demand-driven: while no visible page needs process data the
+//! thread blocks on its control channel and costs nothing.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -13,8 +16,26 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::model::{ProcessInfo, Snapshot};
 use crate::source::{ProcessSource, RawSample};
 
+/// How long to wait after a priming sample before the first real one, so the
+/// first published rates are measured over a short, recent window.
+const PRIME_WAIT: Duration = Duration::from_millis(250);
+
+/// What the visible UI needs from the sampler.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Demand {
+    /// Per-process data and system totals (the Processes page).
+    pub processes: bool,
+}
+
+impl Demand {
+    fn any(self) -> bool {
+        self.processes
+    }
+}
+
 enum Control {
     SetInterval(Duration),
+    SetDemand(Demand),
     RefreshNow,
     Stop,
 }
@@ -38,7 +59,7 @@ pub struct SamplerHandle {
 impl SamplerHandle {
     /// Start sampling. `notify` is called after each snapshot is published
     /// (the UI uses it to request a repaint).
-    pub fn spawn<S, F>(source: S, interval: Duration, notify: F) -> Self
+    pub fn spawn<S, F>(source: S, interval: Duration, demand: Demand, notify: F) -> Self
     where
         S: ProcessSource + 'static,
         F: Fn() + Send + 'static,
@@ -52,7 +73,33 @@ impl SamplerHandle {
             .spawn(move || {
                 let mut sampler = Sampler::new(source);
                 let mut interval = interval;
+                let mut demand = demand;
                 loop {
+                    if !demand.any() {
+                        // Nothing visible needs data: sleep until told otherwise.
+                        match ctrl_rx.recv() {
+                            Ok(Control::SetInterval(d)) => interval = d,
+                            Ok(Control::SetDemand(d)) => {
+                                demand = d;
+                                if demand.any() {
+                                    // Rates across the pause would be averages over
+                                    // minutes; start over from a fresh baseline.
+                                    sampler.reset();
+                                    sampler.next_snapshot();
+                                    match ctrl_rx.recv_timeout(PRIME_WAIT) {
+                                        Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                                        Ok(Control::SetInterval(d)) => interval = d,
+                                        Ok(Control::SetDemand(d)) => demand = d,
+                                        Ok(Control::RefreshNow) | Err(RecvTimeoutError::Timeout) => {}
+                                    }
+                                }
+                            }
+                            Ok(Control::RefreshNow) => {}
+                            Ok(Control::Stop) | Err(_) => break,
+                        }
+                        continue;
+                    }
+
                     let started = Instant::now();
                     let snapshot = Arc::new(sampler.next_snapshot());
                     // Swap under the lock, drop the old snapshot outside it.
@@ -63,6 +110,7 @@ impl SamplerHandle {
                     let wait = interval.saturating_sub(started.elapsed());
                     match ctrl_rx.recv_timeout(wait) {
                         Ok(Control::SetInterval(d)) => interval = d,
+                        Ok(Control::SetDemand(d)) => demand = d,
                         Ok(Control::RefreshNow) => {}
                         Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                         Err(RecvTimeoutError::Timeout) => {}
@@ -86,6 +134,11 @@ impl SamplerHandle {
     /// Change the polling interval; takes effect immediately.
     pub fn set_interval(&self, interval: Duration) {
         let _ = self.ctrl.send(Control::SetInterval(interval));
+    }
+
+    /// Tell the sampler what the visible UI needs; call only on change.
+    pub fn set_demand(&self, demand: Demand) {
+        let _ = self.ctrl.send(Control::SetDemand(demand));
     }
 
     pub fn refresher(&self) -> Refresher {
@@ -129,6 +182,12 @@ impl<S: ProcessSource> Sampler<S> {
             last_sampled_at: None,
             seq: 0,
         }
+    }
+
+    /// Forget previous counters, so the next sample is a new baseline.
+    fn reset(&mut self) {
+        self.prev.clear();
+        self.last_sampled_at = None;
     }
 
     fn next_snapshot(&mut self) -> Snapshot {

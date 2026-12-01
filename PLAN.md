@@ -27,7 +27,7 @@ These extend the invariants in `CLAUDE.md`.
 
 ---
 
-## Phase 0: Foundation (small, lands with Phase 1)
+## Phase 0: Foundation (small, lands with Phase 1) — done
 
 - **Page framework.** Add a tab bar: Processes · Performance · App history · Startup apps · Users · Details · Services · Disk. Each page is a module under `src/pages/` with `fn ui(&mut self, ctx, snapshot)` and `fn demand(&self) -> Demand`. Move the current processes UI out of `app.rs` into `pages/processes.rs`.
 - **Sampler `Demand`.** Add `Control::SetDemand(Demand)`, sent only when demand changes.
@@ -35,7 +35,7 @@ These extend the invariants in `CLAUDE.md`.
 - **Settings** (`src/settings.rs`): a small hand-parsed `key=value` file in `%APPDATA%\FastTaskManager\settings.ini`, with no serde. It stores the default page, always on top, update speed, visible columns, and window size.
 - **Extras:** always on top (`ViewportCommand::WindowLevel`), and a Run new task dialog (command field, Browse, "Create with administrative privileges" → `ShellExecuteExW` open/runas).
 
-## Phase 1: Disk treemap (WizTree-style)
+## Phase 1: Disk treemap (WizTree-style) — done
 
 New module `src/disk/`:
 

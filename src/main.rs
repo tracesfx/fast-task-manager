@@ -3,27 +3,60 @@
 
 mod actions;
 mod app;
+mod disk;
 mod format;
 mod model;
+mod pages;
 mod sampler;
+mod settings;
+mod shell;
 mod source;
+mod squarify;
+mod toasts;
 mod treemap;
 mod view;
 
 use eframe::egui;
 
+use pages::Page;
+use settings::Settings;
+
 fn main() -> eframe::Result {
+    let settings = Settings::load();
+    let page = page_arg().unwrap_or(settings.default_page);
+    let elevated = shell::is_elevated();
+    let title = if elevated {
+        "Fast Task Manager (Administrator)"
+    } else {
+        "Fast Task Manager"
+    };
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_inner_size([settings.window_width, settings.window_height])
+        .with_min_inner_size([600.0, 300.0]);
+    if settings.always_on_top {
+        viewport = viewport.with_always_on_top();
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Fast Task Manager")
-            .with_inner_size([1200.0, 720.0])
-            .with_min_inner_size([600.0, 300.0]),
+        viewport,
         ..Default::default()
     };
 
     eframe::run_native(
         "Fast Task Manager",
         options,
-        Box::new(|cc| Ok(Box::new(app::TaskManagerApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::TaskManagerApp::new(cc, settings, page, elevated)))),
     )
+}
+
+/// `--page <id>`: the page to open on, used when relaunching elevated.
+fn page_arg() -> Option<Page> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--page" {
+            return args.next().and_then(|id| Page::from_id(&id));
+        }
+    }
+    None
 }

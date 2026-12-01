@@ -24,3 +24,7 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+      # Prints how long a raw MFT read of the runner's C: drive takes.
+      - name: Disk scan timing
+        run: cargo test --locked mft_scan_finds_fresh_files -- --nocapture

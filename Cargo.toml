@@ -10,8 +10,22 @@ egui_extras = "0.31"
 # Only the process/CPU/memory module; no rayon thread pool ("multithread"),
 # no disks/networks/components/users.
 sysinfo = { version = "0.34", default-features = false, features = ["system"] }
-# Process actions: end process, set priority. Already in the dependency tree via winit.
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }
+# Win32 APIs: process actions, elevation, shell operations, and the disk
+# scanner (raw volume reads, directory enumeration). Already in the dependency
+# tree via winit, so features only add bindings, not crates.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [profile.release]
 opt-level = 3

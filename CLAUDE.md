@@ -16,11 +16,24 @@ Goals: idle under ~1% CPU and ~50 MB RAM; the UI never blocks on polling.
   Release builds hide the console (`windows_subsystem = "windows"`).
 - sysinfo is built with `default-features = false, features = ["system"]` (no rayon pool).
   0.34 is the minimum: `Process::accumulated_cpu_time` doesn't exist in 0.33.
-- Checks: `cargo clippy --all-targets` (currently clean), `cargo test` (unit tests in `src/view.rs`, `src/treemap.rs`).
-  `.github/workflows/ci.yml` runs both on `windows-latest` (clippy with `-D warnings`),
-  since Smart App Control often blocks the test binary locally.
+- Checks: `cargo clippy --all-targets` (currently clean), `cargo test` (unit tests next to
+  the code; `disk::tests` scans real folders, and `mft_scan_finds_fresh_files` reads the
+  whole C: MFT when elevated, else skips). `.github/workflows/ci.yml` runs both on
+  `windows-latest` (clippy with `-D warnings`; the runner is elevated, so the MFT test
+  runs and prints its timing), since Smart App Control often blocks the test binary locally.
+- From Linux, `cargo clippy --target x86_64-pc-windows-gnu --all-targets` type-checks the
+  Windows code. `src/disk/{tree,ntfs,render}.rs`, `src/squarify.rs` and `src/format.rs`
+  have no Win32 calls, so their tests can run on Linux via a scratch crate that
+  `#[path]`-includes them.
+- Formatting: the code is not rustfmt-clean and CI doesn't check it; don't reformat
+  whole files.
 
 ## Architecture (data flows top to bottom)
+
+Pages: `src/app.rs` is the shell (menu bar, page tabs, Run new task dialog, toasts,
+settings). Each page in `src/pages/` draws its own panels below the nav bar. Only the
+visible page does work: switching pages sends the sampler a new `Demand`, and pages
+free their data on hide. See `PLAN.md` for the phased roadmap.
 
 - `src/source/` — `ProcessSource` trait. Backends report **raw cumulative counters**
   (CPU time, total bytes read/written), not rates, into a reused `RawSample` buffer.
@@ -30,7 +43,9 @@ Goals: idle under ~1% CPU and ~50 MB RAM; the UI never blocks on polling.
   logical cores: `Δcpu / (Δwall × cores) × 100`) and disk B/s from deltas, keyed by
   (PID, start_time) so a reused PID never produces a bogus delta. Publishes
   `Arc<Snapshot>` behind a `Mutex` (lock held only for the swap). Control channel:
-  `SetInterval`, `RefreshNow` (via cloneable `Refresher`), `Stop`.
+  `SetInterval`, `SetDemand`, `RefreshNow` (via cloneable `Refresher`), `Stop`. With an
+  empty `Demand` the thread blocks on the channel (no polling); on resume it resets its
+  deltas, takes an unpublished priming sample, and publishes 250 ms later.
 - `src/model.rs` — immutable `Snapshot`, `ProcessInfo`, `SystemTotals`.
 - `src/view.rs` — snapshot → table rows. Modes: Apps (grouped by lowercase exe path,
   falling back to `name:<name>`), Tree (parent/child), Processes (flat). Filtering,
@@ -46,7 +61,28 @@ Goals: idle under ~1% CPU and ~50 MB RAM; the UI never blocks on polling.
   only overtakes its predecessor when `REORDER_RATIO`× bigger. Double-click a group
   drills into its processes (breadcrumb / Backspace / mouse-back to return). Clicking
   a tile selects the `RowId` and scrolls the table to it.
-- `src/app.rs` — egui UI: totals panel, mode buttons + filter, treemap, table, context menus, toasts.
+- `src/pages/processes.rs` — Processes page: totals panel, mode buttons + filter,
+  treemap, table, context menus.
+- `src/disk/` — WizTree-style disk usage. `tree.rs`: `DiskTree` arena (48-byte `Node`,
+  one name pool, CSR children sorted largest first, extension stats, top-1000 files;
+  `remove` subtracts a deleted node up its ancestors). `mft.rs` + `ntfs.rs`: raw MFT
+  read of a whole NTFS drive (admin only): reader thread streams 4 MB chunks, parser
+  applies fixups and folds extension records into their base record, then links by
+  parent record + sequence number. `walk.rs`: fallback/any-folder scan, ≤8 threads,
+  `GetFileInformationByHandleEx(FileFullDirectoryInfo)`, never follows reparse points.
+  `render.rs`: nested squarified layout + per-pixel cushion shading into one
+  `ColorImage` on a worker thread (latest request wins); `Hit`s in pre-order with
+  subtree `end` for hit-testing. `ScanJob` (mod.rs) runs a scan with atomic progress
+  and cancel; MFT failure falls back to the walk.
+- `src/pages/disk.rs` — Disk usage page: drive bar, folder path/browse, folder tree,
+  largest files, file types (click to highlight), treemap with breadcrumb/zoom, context
+  menu (open, Explorer, copy path, delete to Recycle Bin / permanently with a confirm
+  dialog). The tree is `Arc<RwLock<DiskTree>>` (render worker reads, delete writes).
+- `src/shell.rs` — elevation check/relaunch (`runas`), Run new task, `SHFileOperationW`
+  delete, folder picker. Call from worker threads (they can block on UAC/dialogs).
+- `src/settings.rs` — `%APPDATA%\FastTaskManager\settings.ini`, hand-parsed `key=value`.
+- `src/toasts.rs` — toast list + cloneable `Notifier` any thread can post through.
+- `src/squarify.rs` — the squarified layout both treemaps share.
 - `src/format.rs` — display formatting **and** the matching quantized sort keys.
 
 ## Invariants — keep these when changing code
@@ -54,7 +90,9 @@ Goals: idle under ~1% CPU and ~50 MB RAM; the UI never blocks on polling.
 - **Repaint only on demand.** The UI repaints on input, on `request_repaint()` from
   the sampler after a publish, after an action completes, via `request_repaint_after`
   while a toast is visible, or while a treemap transition runs (≤300 ms after a layout
-  change; skipped when no tile moves). Never add continuous repaints/animations.
+  change; skipped when no tile moves). The Disk page adds: a 100 ms
+  `request_repaint_after` only while a scan is running (progress line), and one repaint
+  when the treemap worker finishes a raster. Never add continuous repaints/animations.
   Verified before the treemap: idle = 2 frames per snapshot (egui always adds one
   follow-up frame); not yet re-measured with it. To debug, log
   `ctx.repaint_causes()` per frame.
@@ -72,6 +110,14 @@ Goals: idle under ~1% CPU and ~50 MB RAM; the UI never blocks on polling.
 - **Tree parent validity:** a parent must have `start_time <= child.start_time`
   (otherwise the parent PID was reused). Nodes unreachable from roots (parent cycles)
   are promoted to roots so nothing disappears.
+- **Disk scans live only while the Disk page is shown.** `DiskPage::on_hide` drops the
+  finished tree (a running scan keeps going and its result is kept until seen). The
+  treemap raster is redone only when its `RenderKey` (focus, pixel size, generation,
+  highlight) changes; a delete bumps `generation`.
+- **Delete safety (disk page):** always confirm; refuse the scan root, drive roots,
+  `%SystemRoot%`, and Windows files at a drive's top level (`$*`, pagefile, hiberfil,
+  System Volume Information, ...). After a delete, find the node again by path before
+  updating the tree, and leave the tree alone if anything is still on disk.
 - **Action safety:** before acting, `actions::open` checks the live process's creation
   time against the snapshot `start_time` (±1 s) to avoid hitting a reused PID.
   Critical processes (PID 0/4, csrss, lsass, wininit, etc.) are refused outright.
@@ -86,4 +132,9 @@ Goals: idle under ~1% CPU and ~50 MB RAM; the UI never blocks on polling.
 - Disk columns come from Windows I/O counters, which include non-disk I/O.
 - Tree rows show each process's own values, not subtree totals.
 - No confirmation before ending processes (matches Task Manager).
-- Next planned step: a `NtQuerySystemInformation` backend implementing `ProcessSource`.
+- Disk page: MFT scan speed and memory on real drives not yet measured on a user
+  machine (CI prints the runner's timing). The folder tree sorts by size only. Hard
+  links are counted once (first name); sparse alternate streams count their real
+  allocation. The walk can't see files the user has no access to (reported as a count).
+- Next planned step (Phase 2): a `NtQuerySystemInformation` backend implementing
+  `ProcessSource`.
