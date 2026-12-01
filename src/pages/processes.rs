@@ -13,6 +13,7 @@ use egui_extras::{Column, TableBuilder, TableRow};
 use crate::actions::{self, Priority, ProcTarget, Request};
 use crate::format;
 use crate::model::Snapshot;
+use crate::pages::Nav;
 use crate::sampler::Refresher;
 use crate::toasts::Notifier;
 use crate::treemap::Treemap;
@@ -42,6 +43,7 @@ enum UiAction {
     /// Selected in the treemap: also scroll the table to it.
     Reveal(RowId),
     Run(Request),
+    Nav(Nav),
 }
 
 pub struct ProcessesPage {
@@ -56,6 +58,8 @@ pub struct ProcessesPage {
     scroll_to_selected: bool,
     treemap: Treemap,
     pub show_treemap: bool,
+    /// "Go to details / service(s)", for the shell to follow.
+    pub nav: Option<Nav>,
     notifier: Notifier,
     refresher: Refresher,
     ctx: egui::Context,
@@ -74,6 +78,7 @@ impl ProcessesPage {
             scroll_to_selected: false,
             treemap: Treemap::default(),
             show_treemap,
+            nav: None,
             notifier,
             refresher,
         }
@@ -116,6 +121,7 @@ impl ProcessesPage {
                 self.scroll_to_selected = true;
             }
             UiAction::Run(request) => self.run(request),
+            UiAction::Nav(nav) => self.nav = Some(nav),
         }
         // Show the result now rather than on the next snapshot.
         self.ctx.request_repaint();
@@ -343,6 +349,12 @@ impl ProcessesPage {
     }
 
     fn table_row(&self, table_row: &mut TableRow, row: &Row, action: &mut Option<UiAction>) {
+        if let RowKind::Section(kind, count) = row.kind {
+            table_row.col(|ui| {
+                ui.label(egui::RichText::new(format!("{} ({count})", kind.section_label())).strong());
+            });
+            return;
+        }
         let procs = &self.snapshot.processes;
         let id = self.view.row_id(row, procs);
         table_row.set_selected(self.row_selected(row, &id));
@@ -358,11 +370,13 @@ impl ProcessesPage {
                 }
             }
             RowKind::Process(i) => (Metrics::of(&procs[i]), 1),
+            RowKind::Section(..) => return,
         };
         let is_aggregate = count > 1;
         // The process behind a single-process row, for its details.
         let single = match row.kind {
             RowKind::Process(i) => Some(&procs[i]),
+            RowKind::Section(..) => None,
             RowKind::Group(g) => match self.view.groups[g].members.as_slice() {
                 [i] => Some(&procs[*i]),
                 _ => None,
@@ -452,6 +466,7 @@ impl ProcessesPage {
                 .map(|&i| ProcTarget::of(&procs[i]))
                 .collect(),
             RowKind::Process(i) => vec![ProcTarget::of(&procs[i])],
+            RowKind::Section(..) => Vec::new(),
         };
         let mut run = |ui: &mut egui::Ui, request: Request| {
             *action = Some(UiAction::Run(request));
@@ -494,6 +509,24 @@ impl ProcessesPage {
         let open = ui.add_enabled(exe.is_some(), egui::Button::new("Open file location"));
         if let (true, Some(exe)) = (open.clicked(), exe) {
             run(ui, Request::OpenLocation(exe.to_path_buf()));
+        }
+
+        // Single-process rows can jump to the Details / Services pages.
+        let single = match row.kind {
+            RowKind::Process(i) => Some(&procs[i]),
+            RowKind::Group(g) if self.view.groups[g].members.len() == 1 => Some(&procs[self.view.groups[g].members[0]]),
+            _ => None,
+        };
+        if let Some(p) = single {
+            ui.separator();
+            if ui.button("Go to details").clicked() {
+                *action = Some(UiAction::Nav(Nav::Details(p.pid)));
+                ui.close_menu();
+            }
+            if !p.services.is_empty() && ui.button("Go to service(s)").clicked() {
+                *action = Some(UiAction::Nav(Nav::Services(p.pid)));
+                ui.close_menu();
+            }
         }
     }
 }

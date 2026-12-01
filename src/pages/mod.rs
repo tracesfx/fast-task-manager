@@ -2,24 +2,57 @@
 //! what background data it needs while visible (`Demand`), so hidden pages
 //! cost nothing.
 
+pub mod details;
 pub mod disk;
 pub mod performance;
 pub mod processes;
+pub mod services;
+
+use crate::actions::{self, Request};
+use crate::sampler::Refresher;
+use crate::toasts::Notifier;
+
+/// A request from one page to show something on another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nav {
+    /// Select this PID on the Details page.
+    Details(u32),
+    /// Show the services running in this PID on the Services page.
+    Services(u32),
+}
+
+/// Runs a process action in the background; its outcome becomes a toast and
+/// the sampler refreshes right away so the result shows.
+pub fn run_action(request: Request, notifier: &Notifier, refresher: &Refresher) {
+    let notifier = notifier.clone();
+    let refresher = refresher.clone();
+    actions::spawn(request, move |outcome| {
+        if let Some(outcome) = outcome {
+            notifier.notify(outcome);
+        }
+        refresher.refresh_now();
+        notifier.ctx().request_repaint();
+    });
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
     Processes,
     Performance,
+    Details,
+    Services,
     Disk,
 }
 
 impl Page {
-    pub const ALL: [Page; 3] = [Page::Processes, Page::Performance, Page::Disk];
+    pub const ALL: [Page; 5] = [Page::Processes, Page::Performance, Page::Details, Page::Services, Page::Disk];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Processes => "Processes",
             Self::Performance => "Performance",
+            Self::Details => "Details",
+            Self::Services => "Services",
             Self::Disk => "Disk usage",
         }
     }
@@ -29,6 +62,8 @@ impl Page {
         match self {
             Self::Processes => "processes",
             Self::Performance => "performance",
+            Self::Details => "details",
+            Self::Services => "services",
             Self::Disk => "disk",
         }
     }

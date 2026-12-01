@@ -89,7 +89,7 @@ New module `src/disk/`:
 - **GPU details:** per-engine utilization plus dedicated and shared memory, from PDH `GPU Engine` / `GPU Adapter Memory` while visible. Re-expand PDH wildcards about every 10 s, not every tick.
 - **Drawing:** a filled polyline per graph, redrawn only when a new snapshot arrives. No scrolling animation.
 
-## Phase 4: Details + Services, Processes upgrades
+## Phase 4: Details + Services, Processes upgrades — done
 
 - **Column registry** (`src/columns.rs`) shared by Processes and Details. Each entry has an id, label, default width, format fn, matching quantized `_key` fn (keeps the stable-ordering invariant), and an `expensive` flag that feeds `Demand`. Right-click a header to choose columns; the choice is persisted.
 - **Details page:**

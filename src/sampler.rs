@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::model::{ProcessInfo, Snapshot};
+use crate::model::{ProcKind, ProcessInfo, Snapshot};
+use crate::services::{self, ServiceEntry};
 use crate::perf::{PerfCollector, PerfData};
 use crate::source::extras::ExtrasCache;
 use crate::source::{ProcessSource, RawSample};
@@ -25,6 +26,20 @@ use crate::source::{ProcessSource, RawSample};
 const PRIME_WAIT: Duration = Duration::from_millis(250);
 /// Time per sample spent fetching extras for processes not seen before.
 const EXTRAS_BUDGET: Duration = Duration::from_millis(30);
+/// Re-list services every this many samples (every sample on the Services page).
+const SERVICES_EVERY: u64 = 5;
+/// Kernel pseudo-processes and early boot processes without a readable path.
+const WINDOWS_NAMES: [&str; 9] = [
+    "Registry",
+    "Memory Compression",
+    "Secure System",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "services.exe",
+    "lsass.exe",
+];
 
 /// What the visible UI needs from the sampler.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -35,12 +50,16 @@ pub struct Demand {
     pub extras: bool,
     /// The Performance page is visible (current CPU clock, GPU counters).
     pub performance: bool,
+    /// The service list (Service Host names, Details, Services page).
+    pub services: bool,
+    /// The Services page is visible: refresh services every sample.
+    pub services_live: bool,
 }
 
 impl Demand {
     /// Whether a visible page uses snapshots at all.
     fn any(self) -> bool {
-        self.processes || self.extras || self.performance
+        self.processes || self.extras || self.performance || self.services
     }
 
     fn wants_processes(self) -> bool {
@@ -185,6 +204,9 @@ struct Sampler<S> {
     last_perf: Arc<PerfData>,
     /// The last process list read, reused while nobody wants a new one.
     last_processes: Arc<Vec<ProcessInfo>>,
+    last_services: Arc<Vec<ServiceEntry>>,
+    /// `%SystemRoot%\`, for telling Windows processes apart.
+    system_root: String,
 }
 
 impl<S: ProcessSource> Sampler<S> {
@@ -200,6 +222,8 @@ impl<S: ProcessSource> Sampler<S> {
             perf: PerfCollector::new(),
             last_perf: Arc::default(),
             last_processes: Arc::default(),
+            last_services: Arc::default(),
+            system_root: std::env::var("SystemRoot").map_or_else(|_| r"C:\Windows\".into(), |r| format!("{}\\", r.trim_end_matches('\\'))),
         }
     }
 
@@ -268,9 +292,19 @@ impl<S: ProcessSource> Sampler<S> {
                 start_time: p.start_time,
                 counters: p.counters,
                 extras: None,
+                kind: ProcKind::Background,
+                service_label: None,
+                services: Vec::new(),
             });
         }
         std::mem::swap(&mut self.prev, &mut self.next_prev);
+
+        if demand.services && (demand.services_live || self.seq.is_multiple_of(SERVICES_EVERY) || self.last_services.is_empty()) {
+            self.last_services = Arc::new(services::list());
+        }
+        if demand.wants_processes() {
+            self.classify(&mut processes);
+        }
 
         if demand.extras {
             let deadline = Instant::now() + EXTRAS_BUDGET;
@@ -301,6 +335,48 @@ impl<S: ProcessSource> Sampler<S> {
             system: self.raw.system.clone(),
             sample_cost,
             perf: Arc::clone(&self.last_perf),
+            services: Arc::clone(&self.last_services),
+        }
+    }
+
+    /// Sorts processes into Apps / Background / Windows and attaches the
+    /// services each one runs.
+    fn classify(&self, processes: &mut [ProcessInfo]) {
+        let windows = crate::app_windows::app_pids();
+        let mut by_pid: HashMap<u32, Vec<&ServiceEntry>> = HashMap::new();
+        for s in self.last_services.iter().filter(|s| s.pid != 0) {
+            by_pid.entry(s.pid).or_default().push(s);
+        }
+        for p in processes {
+            p.kind = if windows.contains(&p.pid) {
+                ProcKind::App
+            } else if self.is_windows(p) {
+                ProcKind::Windows
+            } else {
+                ProcKind::Background
+            };
+            if let Some(list) = by_pid.get(&p.pid) {
+                p.services = list.iter().map(|s| s.name.clone()).collect();
+                if p.name.eq_ignore_ascii_case("svchost.exe") {
+                    let first = &list[0].display_name;
+                    p.service_label = Some(match list.len() {
+                        1 => format!("Service Host: {first}"),
+                        n => format!("Service Host: {first} and {} more", n - 1),
+                    });
+                }
+            }
+        }
+    }
+
+    fn is_windows(&self, p: &ProcessInfo) -> bool {
+        if p.pid <= 4 {
+            return true;
+        }
+        match p.exe.as_deref().and_then(|e| e.to_str()) {
+            Some(path) => path
+                .get(..self.system_root.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&self.system_root)),
+            None => WINDOWS_NAMES.iter().any(|n| n.eq_ignore_ascii_case(&p.name)),
         }
     }
 }

@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::format;
-use crate::model::{ProcessInfo, Snapshot};
+use crate::model::{ProcKind, ProcessInfo, Snapshot};
 
 /// Identifies one process across snapshots; the start time guards against
 /// PID reuse.
@@ -130,7 +130,7 @@ impl<'a> Metrics<'a> {
         Self {
             pid: p.pid,
             parent_pid: p.parent_pid,
-            name: &p.name,
+            name: p.display_name(),
             exe: p.exe.as_deref(),
             cpu_percent: p.cpu_percent,
             working_set: p.working_set,
@@ -155,6 +155,8 @@ pub struct Group {
     disk_write_per_sec: u64,
     /// Earliest known start time of any member (0 = unknown).
     start_time: u64,
+    /// Apps if any member has a window, else Windows if all members are.
+    pub kind: ProcKind,
 }
 
 impl Group {
@@ -169,11 +171,13 @@ impl Group {
             disk_read_per_sec: 0,
             disk_write_per_sec: 0,
             start_time: 0,
+            kind: ProcKind::Windows,
         }
     }
 
     fn add(&mut self, index: usize, p: &ProcessInfo) {
         self.members.push(index);
+        self.kind = self.kind.min(p.kind);
         self.min_pid = self.min_pid.min(p.pid);
         self.cpu_percent += p.cpu_percent;
         self.working_set += p.working_set;
@@ -191,7 +195,7 @@ impl Group {
         Metrics {
             pid: self.min_pid,
             parent_pid: None,
-            name: &first.name,
+            name: first.display_name(),
             exe: first.exe.as_deref(),
             cpu_percent: self.cpu_percent.min(100.0),
             working_set: self.working_set,
@@ -209,6 +213,8 @@ pub enum RowKind {
     Group(usize),
     /// Index into `Snapshot::processes`.
     Process(usize),
+    /// Apps mode: a "Apps (5)" / "Background processes (80)" heading.
+    Section(ProcKind, u32),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -235,6 +241,7 @@ impl View {
         match row.kind {
             RowKind::Group(g) => RowId::Group(self.groups[g].key.clone()),
             RowKind::Process(i) => RowId::Proc(ProcKey::of(&procs[i])),
+            RowKind::Section(kind, _) => RowId::Group(format!("section:{kind:?}")),
         }
     }
 
@@ -428,17 +435,31 @@ fn build_apps(
         ranks.sort_procs(&mut group.members, procs, sort);
     }
 
+    // Sections first (Apps, Background, Windows), then the chosen sort.
     let mut order: Vec<usize> = (0..groups.len()).collect();
     order.sort_by(|&a, &b| {
         let (ga, gb) = (&groups[a], &groups[b]);
-        sort.cmp(&ga.metrics(procs), &gb.metrics(procs))
+        ga.kind
+            .cmp(&gb.kind)
+            .then_with(|| sort.cmp(&ga.metrics(procs), &gb.metrics(procs)))
             .then_with(|| ranks.old_group(&ga.key).cmp(&ranks.old_group(&gb.key)))
             .then(ga.min_pid.cmp(&gb.min_pid))
     });
 
-    let mut rows = Vec::with_capacity(order.len());
+    let mut rows = Vec::with_capacity(order.len() + 3);
+    let mut section = None;
     for g in order {
         let group = &groups[g];
+        if section != Some(group.kind) {
+            section = Some(group.kind);
+            let count = groups.iter().filter(|x| x.kind == group.kind).count() as u32;
+            rows.push(Row {
+                kind: RowKind::Section(group.kind, count),
+                depth: 0,
+                expander: None,
+                context_only: false,
+            });
+        }
         ranks.record_group(&group.key);
         let expandable = group.members.len() > 1;
         let is_expanded = expandable && expanded.contains(&group.key);
@@ -623,6 +644,10 @@ impl TreeEmitter<'_> {
 /// Executables are grouped by full path; processes whose path can't be read
 /// (protected system processes) fall back to grouping by name.
 pub fn group_key(p: &ProcessInfo) -> String {
+    // Each service host is its own row, named after its services.
+    if p.service_label.is_some() {
+        return format!("svc:{}:{}", p.pid, p.start_time);
+    }
     match &p.exe {
         Some(exe) if !exe.as_os_str().is_empty() => exe.to_string_lossy().to_lowercase(),
         _ => format!("name:{}", p.name.to_lowercase()),
@@ -651,6 +676,7 @@ impl<'a> Filter<'a> {
         !self.is_active()
             || self.pid == Some(p.pid)
             || contains_ignore_ascii_case(&p.name, self.text)
+            || p.service_label.as_deref().is_some_and(|l| contains_ignore_ascii_case(l, self.text))
             || p.exe
                 .as_ref()
                 .is_some_and(|e| contains_ignore_ascii_case(&e.to_string_lossy(), self.text))
@@ -696,9 +722,10 @@ mod tests {
     fn pids(view: &View, s: &Snapshot) -> Vec<u32> {
         view.rows
             .iter()
-            .map(|r| match r.kind {
-                RowKind::Process(i) => s.processes[i].pid,
-                RowKind::Group(g) => view.groups[g].min_pid,
+            .filter_map(|r| match r.kind {
+                RowKind::Process(i) => Some(s.processes[i].pid),
+                RowKind::Group(g) => Some(view.groups[g].min_pid),
+                RowKind::Section(..) => None,
             })
             .collect()
     }
@@ -723,14 +750,39 @@ mod tests {
         ]);
         let mut state = ViewState::default();
         let view = state.build(&s);
-        assert_eq!(view.rows.len(), 2);
+        // One "Background processes" heading, then the two groups.
+        assert_eq!(view.rows.len(), 3);
+        assert_eq!(view.rows[0].kind, RowKind::Section(ProcKind::Background, 2));
         let chrome = view.find_group(r"c:\apps\chrome.exe").unwrap();
         assert_eq!(chrome.members.len(), 2);
         assert!((chrome.metrics(&s.processes).cpu_percent - 3.0).abs() < 1e-6);
-        assert_eq!(view.rows[0].expander, Some(false));
+        assert_eq!(view.rows[1].expander, Some(false));
 
         state.toggle(&RowId::Group(chrome.key.clone()));
-        assert_eq!(state.build(&s).rows.len(), 4);
+        assert_eq!(state.build(&s).rows.len(), 5);
+    }
+
+    #[test]
+    fn apps_come_before_background_and_windows_processes() {
+        let mut app = proc(3, None, "editor.exe", 0.0, 1);
+        app.kind = ProcKind::App;
+        let mut win = proc(1, None, "svchost.exe", 50.0, 1);
+        win.kind = ProcKind::Windows;
+        win.service_label = Some("Service Host: Audio".into());
+        let s = snap(1, vec![win, proc(2, None, "tool.exe", 9.0, 1), app]);
+        let view = ViewState::default().build(&s);
+        let kinds: Vec<_> = view.rows.iter().map(|r| r.kind).collect();
+        assert!(matches!(kinds[0], RowKind::Section(ProcKind::App, 1)));
+        assert!(matches!(kinds[2], RowKind::Section(ProcKind::Background, 1)));
+        assert!(matches!(kinds[4], RowKind::Section(ProcKind::Windows, 1)));
+        assert_eq!(pids(&view, &s), [3, 2, 1]);
+        // The service host is its own group, shown by its label.
+        let host = &view.groups[match kinds[5] {
+            RowKind::Group(g) => g,
+            _ => panic!("expected a group"),
+        }];
+        assert_eq!(host.metrics(&s.processes).name, "Service Host: Audio");
+        assert!(host.key.starts_with("svc:"));
     }
 
     #[test]
@@ -770,7 +822,7 @@ mod tests {
             .iter()
             .map(|r| match r.kind {
                 RowKind::Process(i) => (s.processes[i].pid, r.depth),
-                RowKind::Group(_) => unreachable!(),
+                RowKind::Group(_) | RowKind::Section(..) => unreachable!(),
             })
             .collect();
         assert_eq!(rows.len(), 5, "every process appears exactly once: {rows:?}");

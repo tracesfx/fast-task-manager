@@ -1,4 +1,5 @@
-//! Process actions (end, set priority, open file location).
+//! Process actions: end, set priority and affinity, suspend/resume, create
+//! a dump file, open file location, Properties, search online.
 //!
 //! Each request runs on its own short-lived thread so the UI never waits on
 //! a Win32 call, and reports back a human-readable `Outcome` for a toast.
@@ -12,13 +13,25 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE,
 };
-use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, SetPriorityClass, TerminateProcess, WaitForSingleObject,
-    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
-    IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_ACCESS_RIGHTS,
-    PROCESS_CREATION_FLAGS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE,
 };
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    MiniDumpWithFullMemory, MiniDumpWithFullMemoryInfo, MiniDumpWithHandleData,
+    MiniDumpWithThreadInfo, MiniDumpWithUnloadedModules, MiniDumpWriteDump,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::Threading::{
+    GetProcessAffinityMask, GetProcessTimes, OpenProcess, SetPriorityClass, SetProcessAffinityMask,
+    TerminateProcess, WaitForSingleObject, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS,
+    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_ACCESS_RIGHTS,
+    PROCESS_CREATION_FLAGS, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    PROCESS_VM_READ,
+};
+use windows_sys::Win32::UI::Shell::{SHObjectProperties, SHOP_FILEPATH};
+
+use crate::shell::wide;
 
 use crate::model::ProcessInfo;
 
@@ -102,7 +115,17 @@ impl Priority {
 pub enum Request {
     End(Vec<ProcTarget>),
     SetPriority(Vec<ProcTarget>, Priority),
+    /// Bit mask of logical processors (current processor group).
+    SetAffinity(Vec<ProcTarget>, usize),
+    Suspend(Vec<ProcTarget>),
+    Resume(Vec<ProcTarget>),
+    /// Full memory dump into the temp folder.
+    Dump(ProcTarget),
     OpenLocation(PathBuf),
+    /// The file's Properties dialog.
+    Properties(PathBuf),
+    /// Web search for a process name.
+    SearchOnline(String),
 }
 
 #[derive(Clone, Debug)]
@@ -124,8 +147,141 @@ fn run(request: Request) -> Option<Outcome> {
     match request {
         Request::End(targets) => Some(end_processes(&targets)),
         Request::SetPriority(targets, priority) => Some(set_priority(&targets, priority)),
+        Request::SetAffinity(targets, mask) => Some(set_affinity(&targets, mask)),
+        Request::Suspend(targets) => Some(suspend_resume(&targets, true)),
+        Request::Resume(targets) => Some(suspend_resume(&targets, false)),
+        Request::Dump(target) => Some(dump(&target)),
         Request::OpenLocation(path) => open_location(&path),
+        Request::Properties(path) => properties(&path),
+        Request::SearchOnline(query) => search_online(&query),
     }
+}
+
+/// (process mask, system mask) of a process, for the affinity dialog. Fast
+/// enough to call on the UI thread.
+pub fn affinity(t: &ProcTarget) -> Option<(usize, usize)> {
+    let h = open(t, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    let (mut process, mut system) = (0usize, 0usize);
+    (unsafe { GetProcessAffinityMask(h.0, &mut process, &mut system) } != 0).then_some((process, system))
+}
+
+fn set_affinity(targets: &[ProcTarget], mask: usize) -> Outcome {
+    let results: Vec<_> = targets
+        .iter()
+        .map(|t| {
+            if is_critical(t) {
+                return Err(Failure::Critical);
+            }
+            let h = open(t, PROCESS_SET_INFORMATION)?;
+            if unsafe { SetProcessAffinityMask(h.0, mask) } != 0 {
+                Ok(())
+            } else {
+                Err(Failure::last_error())
+            }
+        })
+        .collect();
+    summarize(targets, &results, "Set affinity for", "set the affinity of")
+}
+
+type NtProcessFn = unsafe extern "system" fn(HANDLE) -> i32;
+
+/// `NtSuspendProcess` / `NtResumeProcess`, looked up in ntdll at run time
+/// (they have no import library entry in the SDK bindings).
+fn nt_process_fn(name: &str) -> Option<NtProcessFn> {
+    let ntdll = wide("ntdll.dll");
+    let module = unsafe { GetModuleHandleW(ntdll.as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+    let cname = std::ffi::CString::new(name).ok()?;
+    let f = unsafe { GetProcAddress(module, cname.as_ptr().cast()) }?;
+    // SAFETY: both functions take a process handle and return NTSTATUS.
+    Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, NtProcessFn>(f) })
+}
+
+fn suspend_resume(targets: &[ProcTarget], suspend: bool) -> Outcome {
+    let name = if suspend { "NtSuspendProcess" } else { "NtResumeProcess" };
+    let Some(f) = nt_process_fn(name) else {
+        return Outcome { message: format!("{name} is not available"), is_error: true };
+    };
+    let me = std::process::id();
+    let results: Vec<_> = targets
+        .iter()
+        .map(|t| {
+            // Suspending this app would freeze the window you'd resume it from.
+            if is_critical(t) || t.pid == me {
+                return Err(Failure::Critical);
+            }
+            let h = open(t, PROCESS_SUSPEND_RESUME)?;
+            if unsafe { f(h.0) } >= 0 {
+                Ok(())
+            } else {
+                Err(Failure::AccessDenied)
+            }
+        })
+        .collect();
+    let (done, attempt) = if suspend { ("Suspended", "suspend") } else { ("Resumed", "resume") };
+    summarize(targets, &results, done, attempt)
+}
+
+/// Writes a full memory dump to `%TEMP%\<name>.DMP` (or `<name> (2).DMP`, ...).
+fn dump(t: &ProcTarget) -> Outcome {
+    let fail = |why: String| Outcome { message: format!("Could not create a dump of {}: {why}", t.name), is_error: true };
+    if is_critical(t) {
+        return fail(Failure::Critical.describe());
+    }
+    let h = match open(t, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ) {
+        Ok(h) => h,
+        Err(f) => return fail(f.describe()),
+    };
+    let stem = Path::new(&t.name).file_stem().map_or_else(|| t.name.clone(), |s| s.to_string_lossy().into_owned());
+    let dir = std::env::temp_dir();
+    let mut path = dir.join(format!("{stem}.DMP"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("{stem} ({n}).DMP"));
+        n += 1;
+    }
+    let wpath = wide(path.as_os_str());
+    let file = unsafe {
+        CreateFileW(wpath.as_ptr(), FILE_GENERIC_WRITE, 0, std::ptr::null(), CREATE_NEW, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut())
+    };
+    if file == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return fail(format!("can't create {}", path.display()));
+    }
+    let file = OwnedHandle(file);
+    let kind = MiniDumpWithFullMemory
+        | MiniDumpWithHandleData
+        | MiniDumpWithUnloadedModules
+        | MiniDumpWithFullMemoryInfo
+        | MiniDumpWithThreadInfo;
+    let ok = unsafe { MiniDumpWriteDump(h.0, t.pid, file.0, kind, std::ptr::null(), std::ptr::null(), std::ptr::null()) };
+    drop(file);
+    if ok == 0 {
+        let _ = std::fs::remove_file(&path);
+        return fail(Failure::last_error().describe());
+    }
+    Outcome { message: format!("Dump file of {} written to {}", t.name, path.display()), is_error: false }
+}
+
+fn properties(path: &Path) -> Option<Outcome> {
+    let w = wide(path.as_os_str());
+    let ok = unsafe { SHObjectProperties(std::ptr::null_mut(), SHOP_FILEPATH as u32, w.as_ptr(), std::ptr::null()) };
+    (ok == 0).then(|| Outcome { message: format!("Could not show properties of {}", path.display()), is_error: true })
+}
+
+fn search_online(query: &str) -> Option<Outcome> {
+    let encoded: String = query
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b' ' => "+".into(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    crate::shell::run_task(&format!("https://www.bing.com/search?q={encoded}"), false)
+        .err()
+        .map(|e| Outcome { message: e, is_error: true })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,5 +470,54 @@ fn summarize(
     Outcome {
         message,
         is_error: denied + critical + other > 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::{NtSource, ProcessSource, RawSample};
+
+    fn suspended(pid: u32) -> bool {
+        let mut src = NtSource::new();
+        let mut raw = RawSample::default();
+        src.sample(&mut raw, true);
+        raw.processes.iter().find(|p| p.pid == pid).expect("child missing").counters.suspended
+    }
+
+    #[test]
+    fn suspend_resume_affinity_and_dump_a_child() {
+        let mut child = Command::new("cmd").args(["/c", "ping -n 30 127.0.0.1 >nul"]).spawn().unwrap();
+        let t = ProcTarget { pid: child.id(), start_time: 0, name: "cmd.exe".into() };
+
+        let o = suspend_resume(std::slice::from_ref(&t), true);
+        assert!(!o.is_error, "{}", o.message);
+        assert!(suspended(t.pid));
+        let o = suspend_resume(std::slice::from_ref(&t), false);
+        assert!(!o.is_error, "{}", o.message);
+        assert!(!suspended(t.pid));
+
+        let (_, system) = affinity(&t).expect("affinity");
+        let one = system.isolate_lowest_one(); // lowest available CPU
+        let o = set_affinity(std::slice::from_ref(&t), one);
+        assert!(!o.is_error, "{}", o.message);
+        assert_eq!(affinity(&t).unwrap().0, one);
+
+        let o = dump(&t);
+        assert!(!o.is_error, "{}", o.message);
+        let path = PathBuf::from(o.message.rsplit_once(" written to ").unwrap().1);
+        assert!(std::fs::metadata(&path).unwrap().len() > 0);
+        let _ = std::fs::remove_file(path);
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn refuses_to_suspend_itself_or_critical_processes() {
+        let me = ProcTarget { pid: std::process::id(), start_time: 0, name: "test.exe".into() };
+        let lsass = ProcTarget { pid: 4, start_time: 0, name: "System".into() };
+        assert!(suspend_resume(&[me], true).is_error);
+        assert!(suspend_resume(&[lsass], true).is_error);
     }
 }

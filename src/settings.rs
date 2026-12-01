@@ -17,6 +17,8 @@ pub struct Settings {
     pub show_treemap: bool,
     pub window_width: f32,
     pub window_height: f32,
+    /// Comma-separated column ids of the Details page.
+    pub details_columns: String,
 }
 
 impl Default for Settings {
@@ -28,6 +30,7 @@ impl Default for Settings {
             show_treemap: true,
             window_width: 1200.0,
             window_height: 720.0,
+            details_columns: crate::columns::to_ids(crate::columns::DEFAULT),
         }
     }
 }
@@ -72,6 +75,7 @@ impl Settings {
                         s.window_width = w.clamp(600.0, 10_000.0);
                     }
                 }
+                "details_columns" if !value.is_empty() => s.details_columns = value.to_owned(),
                 "window_height" => {
                     if let Ok(h) = value.parse::<f32>() {
                         s.window_height = h.clamp(300.0, 10_000.0);
@@ -86,13 +90,14 @@ impl Settings {
     fn to_text(&self) -> String {
         let flag = |b: bool| if b { "1" } else { "0" };
         format!(
-            "default_page={}\nalways_on_top={}\ninterval_ms={}\nshow_treemap={}\nwindow_width={:.0}\nwindow_height={:.0}\n",
+            "default_page={}\nalways_on_top={}\ninterval_ms={}\nshow_treemap={}\nwindow_width={:.0}\nwindow_height={:.0}\ndetails_columns={}\n",
             self.default_page.id(),
             flag(self.always_on_top),
             self.interval_ms,
             flag(self.show_treemap),
             self.window_width,
             self.window_height,
+            self.details_columns,
         )
     }
 }
@@ -115,6 +120,7 @@ mod tests {
             show_treemap: false,
             window_width: 1500.0,
             window_height: 900.0,
+            details_columns: "name,pid,cpu".into(),
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
     }

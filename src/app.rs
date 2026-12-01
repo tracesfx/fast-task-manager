@@ -10,11 +10,14 @@ use std::time::Duration;
 
 use eframe::egui;
 
+use crate::columns;
 use crate::model::Snapshot;
+use crate::pages::details::DetailsPage;
 use crate::pages::disk::DiskPage;
 use crate::pages::performance::PerformancePage;
 use crate::pages::processes::ProcessesPage;
-use crate::pages::Page;
+use crate::pages::services::ServicesPage;
+use crate::pages::{Nav, Page};
 use crate::sampler::{Demand, SamplerHandle};
 use crate::settings::Settings;
 use crate::shell;
@@ -36,6 +39,8 @@ pub struct TaskManagerApp {
     elevated: bool,
     processes: ProcessesPage,
     performance: PerformancePage,
+    details: DetailsPage,
+    services: ServicesPage,
     disk: DiskPage,
     toasts: Toasts,
     run_dialog: Option<RunDialog>,
@@ -51,7 +56,8 @@ impl TaskManagerApp {
     ) -> Self {
         let ctx = cc.egui_ctx.clone();
         let toasts = Toasts::new(&ctx);
-        let demand = demand_for(page);
+        let details_columns = columns::from_ids(&settings.details_columns);
+        let demand = demand_for(page, details_columns.iter().any(|&c| columns::def(c).extras));
         let repaint_ctx = ctx.clone();
         let source: Box<dyn ProcessSource> = if use_sysinfo {
             Box::new(SysinfoSource::new())
@@ -67,10 +73,13 @@ impl TaskManagerApp {
         let processes = ProcessesPage::new(toasts.notifier(), sampler.refresher(), settings.show_treemap);
         let mut disk = DiskPage::new(toasts.notifier(), elevated);
         let mut performance = PerformancePage::new();
+        let details = DetailsPage::new(toasts.notifier(), sampler.refresher(), details_columns);
+        let mut services = ServicesPage::new(toasts.notifier(), sampler.refresher());
         match page {
             Page::Disk => disk.on_show(),
             Page::Performance => performance.on_show(&ctx),
-            Page::Processes => {}
+            Page::Services => services.on_show(),
+            Page::Processes | Page::Details => {}
         }
         Self {
             snapshot: sampler.latest(),
@@ -81,6 +90,8 @@ impl TaskManagerApp {
             elevated,
             processes,
             performance,
+            details,
+            services,
             disk,
             toasts,
             run_dialog: None,
@@ -98,12 +109,33 @@ impl TaskManagerApp {
         match page {
             Page::Disk => self.disk.on_show(),
             Page::Performance => self.performance.on_show(&self.toasts.notifier().ctx().clone()),
-            Page::Processes => {}
+            Page::Services => self.services.on_show(),
+            Page::Processes | Page::Details => {}
         }
-        let demand = demand_for(page);
+        self.update_demand();
+    }
+
+    /// Sends the sampler what the visible page needs, if that changed.
+    fn update_demand(&mut self) {
+        let demand = demand_for(self.page, self.details.wants_extras());
         if demand != self.demand {
             self.demand = demand;
             self.sampler.set_demand(demand);
+        }
+    }
+
+    /// Follows a "Go to details / service(s)" request from a page.
+    fn navigate(&mut self, nav: Nav) {
+        match nav {
+            Nav::Details(pid) => {
+                self.switch_to(Page::Details);
+                self.snapshot = self.sampler.latest();
+                self.details.reveal(pid, &self.snapshot);
+            }
+            Nav::Services(pid) => {
+                self.switch_to(Page::Services);
+                self.services.show_pid(pid);
+            }
         }
     }
 
@@ -257,7 +289,25 @@ impl eframe::App for TaskManagerApp {
                 self.snapshot = self.sampler.latest();
                 self.performance.ui(ctx, &self.snapshot);
             }
+            Page::Details => {
+                self.snapshot = self.sampler.latest();
+                self.details.ui(ctx, &self.snapshot);
+                if std::mem::take(&mut self.details.columns_changed) {
+                    self.settings.details_columns = columns::to_ids(&self.details.columns);
+                    self.settings.save();
+                    self.update_demand();
+                }
+            }
+            Page::Services => {
+                self.snapshot = self.sampler.latest();
+                self.services.ui(ctx, &self.snapshot);
+            }
             Page::Disk => self.disk.ui(ctx),
+        }
+        let nav = self.processes.nav.take().or(self.details.nav.take()).or(self.services.nav.take());
+        if let Some(nav) = nav {
+            self.navigate(nav);
+            ctx.request_repaint();
         }
 
         self.run_dialog(ctx);
@@ -277,13 +327,15 @@ impl Drop for TaskManagerApp {
     }
 }
 
-fn demand_for(page: Page) -> Demand {
+fn demand_for(page: Page, details_extras: bool) -> Demand {
     Demand {
         // The Performance page uses the process list for compressed memory.
-        processes: matches!(page, Page::Processes | Page::Performance),
-        // Nothing shows per-process extras yet (the Details page will).
-        extras: false,
+        processes: matches!(page, Page::Processes | Page::Performance | Page::Details),
+        extras: page == Page::Details && details_extras,
         performance: page == Page::Performance,
+        // Service Host names, "Go to service(s)", and the Services page.
+        services: matches!(page, Page::Processes | Page::Details | Page::Services),
+        services_live: page == Page::Services,
     }
 }
 

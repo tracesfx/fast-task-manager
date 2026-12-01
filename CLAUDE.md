@@ -49,7 +49,8 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
   `--sysinfo` flag, leaves `ProcCounters` zeroed. `extras.rs`: `ExtrasCache` of
   `ProcExtras` (command line, user, description/company, platform, elevated, UAC
   virtualization, DEP), fetched once per process, ≤30 ms per sample, only while
-  `Demand::extras` (nothing sets it yet; the Details page will), cleared when off.
+  `Demand::extras` (the Details page sets it while an `extras` column is visible),
+  cleared when off.
 - `src/perf/` — Performance page data. `PerfCollector` (owned by the sampler) turns each
   sample into `PerfData` (60-point `Series` per graph): CPU total/per-core, memory,
   `disks.rs` (`IOCTL_DISK_PERFORMANCE` on `\\.\PhysicalDriveN` opened with no access,
@@ -70,15 +71,25 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
   history); the process list is read only while `Demand` wants it (otherwise the last
   list is carried forward via `Arc`), and the UI is notified only when `Demand::any()`.
   When processes become wanted again it resets its deltas, takes an unpublished
-  priming sample, and publishes 250 ms later.
+  priming sample, and publishes 250 ms later. While processes are wanted it also
+  classifies each one (`ProcKind`: App if `app_windows::app_pids()` finds a visible
+  unowned titled uncloaked top-level window, Windows if under `%SystemRoot%` or a
+  kernel pseudo-process, else Background) and attaches its services and a
+  "Service Host: X" label for svchost. Services (`Demand::services`) are re-listed every
+  5th sample, every sample on the Services page (`services_live`).
 - `src/model.rs` — immutable `Snapshot`, `ProcessInfo` (+ `ProcCounters`,
   `Option<Arc<ProcExtras>>`), `SystemTotals` (+ commit, cache, pools, handles, threads).
 - `src/view.rs` — snapshot → table rows. PID 0 (System Idle Process) is in the snapshot
   but never in this view or the treemap (its CPU is idle time). Modes: Apps (grouped by lowercase exe path,
-  falling back to `name:<name>`), Tree (parent/child), Processes (flat). Filtering,
+  falling back to `name:<name>`; each service host is its own `svc:<pid>:<start>` group;
+  groups sorted into `RowKind::Section` headings Apps / Background / Windows first),
+  Tree (parent/child), Processes (flat). Names shown are `display_name()` (the service
+  host label when there is one). Filtering,
   sorting, and `ViewState` (persists across snapshots).
-- `src/actions.rs` — end process/group/tree, set priority, open file location
-  (`explorer /select,"..."` via `raw_arg`). Each request runs on its own thread and
+- `src/actions.rs` — end process/group/tree, set priority, set affinity, suspend/resume
+  (`NtSuspendProcess`/`NtResumeProcess` via `GetProcAddress`; refuses itself and critical
+  processes), full-memory dump to `%TEMP%\<name>.DMP`, Properties (`SHObjectProperties`),
+  search online (Bing), open file location (`explorer /select,"..."` via `raw_arg`). Each request runs on its own thread and
   returns an `Outcome` shown as a toast.
 - `src/treemap.rs` — live treemap (resizable panel above the table, toggle in the
   controls row). Own squarified layout over app groups (`ViewState::app_groups`,
@@ -96,6 +107,16 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
 - `src/pages/processes.rs` — Processes page: totals panel (incl. committed memory,
   threads, handles), mode buttons + filter, treemap, table (row tooltip with the
   process's counters; "Suspended" marker), context menus.
+- `src/columns.rs` — Details page column registry: id (settings), label, width, numeric,
+  `extras`; `text` and a quantized `key` per column (`Key::Num` / lowercase `Key::Text`).
+- `src/pages/details.rs` — Details page: flat table of the registry's columns (choice
+  saved as `details_columns`), sort on any column with previous-rank tie-break, filter,
+  context menu (end task/tree, suspend/resume, priority, affinity dialog, dump, open
+  location, search, Properties, go to services). Selection by `ProcKey`.
+- `src/services.rs` + `src/pages/services.rs` — service list (from the snapshot),
+  descriptions and svchost groups loaded once on a thread, start/stop/restart on a
+  thread (restart waits ≤30 s for the stop), Open Services, go to details. Pages ask for
+  cross-page jumps with `pages::Nav`, followed by the shell.
 - `src/disk/` — WizTree-style disk usage. `tree.rs`: `DiskTree` arena (48-byte `Node`,
   one name pool, CSR children sorted largest first, extension stats, top-1000 files;
   `remove` subtracts a deleted node up its ancestors). `mft.rs` + `ntfs.rs`: raw MFT
@@ -174,4 +195,8 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
   (modified/standby need admin-only queries); the bar shows in use vs available. GPU
   engines are grouped by type (busiest engine of each type). Per-process network/GPU
   columns are Phase 5. Graph look not yet checked on a real machine.
-- Next planned step: Phase 4, Details + Services (see `PLAN.md`).
+- Details page: no GDI/USER object columns yet (they need a handle per process per
+  sample); the Processes page keeps its own fixed columns rather than the registry.
+  Efficiency mode is Phase 6. Service details are loaded once per run (a new service
+  shows without a description until restart).
+- Next planned step: Phase 5, per-process network and GPU (see `PLAN.md`).

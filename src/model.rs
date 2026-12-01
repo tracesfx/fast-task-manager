@@ -72,6 +72,27 @@ pub struct ProcExtras {
     pub dep: Option<bool>,
 }
 
+/// Task Manager's grouping on the Processes page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProcKind {
+    /// Has a top-level application window.
+    App,
+    #[default]
+    Background,
+    /// Part of Windows (in the Windows folder, or a kernel pseudo-process).
+    Windows,
+}
+
+impl ProcKind {
+    pub fn section_label(self) -> &'static str {
+        match self {
+            Self::App => "Apps",
+            Self::Background => "Background processes",
+            Self::Windows => "Windows processes",
+        }
+    }
+}
+
 /// One process, with rates already computed from deltas between samples.
 #[derive(Clone, Debug, Default)]
 pub struct ProcessInfo {
@@ -91,6 +112,18 @@ pub struct ProcessInfo {
     pub start_time: u64,
     pub counters: ProcCounters,
     pub extras: Option<Arc<ProcExtras>>,
+    pub kind: ProcKind,
+    /// "Service Host: Windows Audio" for svchost processes running services.
+    pub service_label: Option<String>,
+    /// Names of the services this process runs (empty if none / unknown).
+    pub services: Vec<String>,
+}
+
+impl ProcessInfo {
+    /// The name shown on the Processes page.
+    pub fn display_name(&self) -> &str {
+        self.service_label.as_deref().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -127,4 +160,6 @@ pub struct Snapshot {
     pub sample_cost: Duration,
     /// CPU, memory, disk, network and GPU history for the Performance page.
     pub perf: Arc<crate::perf::PerfData>,
+    /// All services, refreshed while a page that shows them is visible.
+    pub services: Arc<Vec<crate::services::ServiceEntry>>,
 }

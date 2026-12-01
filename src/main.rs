@@ -3,12 +3,15 @@
 
 mod actions;
 mod app;
+mod app_windows;
+mod columns;
 mod disk;
 mod format;
 mod model;
 mod pages;
 mod perf;
 mod sampler;
+mod services;
 mod settings;
 mod shell;
 mod source;
