@@ -51,13 +51,14 @@ pub struct RawSample {
 }
 
 pub trait ProcessSource: Send {
-    /// Refresh all data and write it into `out`, reusing its allocations.
-    /// `out` is cleared by the implementation.
-    fn sample(&mut self, out: &mut RawSample);
+    /// Refresh data and write it into `out`, reusing its allocations. System
+    /// totals are always refreshed; the process list only with `processes`
+    /// (otherwise it is left empty).
+    fn sample(&mut self, out: &mut RawSample, processes: bool);
 }
 
 impl ProcessSource for Box<dyn ProcessSource> {
-    fn sample(&mut self, out: &mut RawSample) {
-        (**self).sample(out);
+    fn sample(&mut self, out: &mut RawSample, processes: bool) {
+        (**self).sample(out, processes);
     }
 }

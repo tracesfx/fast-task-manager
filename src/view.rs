@@ -688,7 +688,7 @@ mod tests {
     fn snap(seq: u64, processes: Vec<ProcessInfo>) -> Snapshot {
         Snapshot {
             seq,
-            processes,
+            processes: std::sync::Arc::new(processes),
             ..Default::default()
         }
     }

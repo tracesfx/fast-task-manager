@@ -12,6 +12,7 @@ use eframe::egui;
 
 use crate::model::Snapshot;
 use crate::pages::disk::DiskPage;
+use crate::pages::performance::PerformancePage;
 use crate::pages::processes::ProcessesPage;
 use crate::pages::Page;
 use crate::sampler::{Demand, SamplerHandle};
@@ -34,6 +35,7 @@ pub struct TaskManagerApp {
     demand: Demand,
     elevated: bool,
     processes: ProcessesPage,
+    performance: PerformancePage,
     disk: DiskPage,
     toasts: Toasts,
     run_dialog: Option<RunDialog>,
@@ -64,8 +66,11 @@ impl TaskManagerApp {
         );
         let processes = ProcessesPage::new(toasts.notifier(), sampler.refresher(), settings.show_treemap);
         let mut disk = DiskPage::new(toasts.notifier(), elevated);
-        if page == Page::Disk {
-            disk.on_show();
+        let mut performance = PerformancePage::new();
+        match page {
+            Page::Disk => disk.on_show(),
+            Page::Performance => performance.on_show(&ctx),
+            Page::Processes => {}
         }
         Self {
             snapshot: sampler.latest(),
@@ -75,6 +80,7 @@ impl TaskManagerApp {
             demand,
             elevated,
             processes,
+            performance,
             disk,
             toasts,
             run_dialog: None,
@@ -85,13 +91,14 @@ impl TaskManagerApp {
         if page == self.page {
             return;
         }
-        match self.page {
-            Page::Disk => self.disk.on_hide(),
-            Page::Processes => {}
+        if self.page == Page::Disk {
+            self.disk.on_hide();
         }
         self.page = page;
-        if page == Page::Disk {
-            self.disk.on_show();
+        match page {
+            Page::Disk => self.disk.on_show(),
+            Page::Performance => self.performance.on_show(&self.toasts.notifier().ctx().clone()),
+            Page::Processes => {}
         }
         let demand = demand_for(page);
         if demand != self.demand {
@@ -246,6 +253,10 @@ impl eframe::App for TaskManagerApp {
                     self.settings.save();
                 }
             }
+            Page::Performance => {
+                self.snapshot = self.sampler.latest();
+                self.performance.ui(ctx, &self.snapshot);
+            }
             Page::Disk => self.disk.ui(ctx),
         }
 
@@ -268,9 +279,11 @@ impl Drop for TaskManagerApp {
 
 fn demand_for(page: Page) -> Demand {
     Demand {
-        processes: page == Page::Processes,
+        // The Performance page uses the process list for compressed memory.
+        processes: matches!(page, Page::Processes | Page::Performance),
         // Nothing shows per-process extras yet (the Details page will).
         extras: false,
+        performance: page == Page::Performance,
     }
 }
 

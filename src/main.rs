@@ -7,6 +7,7 @@ mod disk;
 mod format;
 mod model;
 mod pages;
+mod perf;
 mod sampler;
 mod settings;
 mod shell;

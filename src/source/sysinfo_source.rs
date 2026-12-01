@@ -29,14 +29,15 @@ impl SysinfoSource {
 }
 
 impl ProcessSource for SysinfoSource {
-    fn sample(&mut self, out: &mut RawSample) {
+    fn sample(&mut self, out: &mut RawSample, processes: bool) {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
-        self.sys
-            .refresh_processes_specifics(ProcessesToUpdate::All, true, self.refresh_kind);
-
         out.processes.clear();
-        out.processes.extend(self.sys.processes().values().map(|p| {
+        if processes {
+            self.sys
+                .refresh_processes_specifics(ProcessesToUpdate::All, true, self.refresh_kind);
+        }
+        out.processes.extend(self.sys.processes().values().filter(|_| processes).map(|p| {
             let disk = p.disk_usage();
             RawProcess {
                 pid: p.pid().as_u32(),

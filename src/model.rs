@@ -108,6 +108,7 @@ pub struct SystemTotals {
     pub nonpaged_pool: u64,
     pub handles: u32,
     pub threads: u32,
+    pub processes: u32,
 }
 
 /// A complete, immutable view of the system at one point in time.
@@ -118,8 +119,12 @@ pub struct Snapshot {
     pub seq: u64,
     /// Wall-clock time of the sample, seconds since the Unix epoch.
     pub unix_time: u64,
-    pub processes: Vec<ProcessInfo>,
+    /// Shared, so a snapshot taken while no page wants processes can carry
+    /// the last list forward instead of an empty one.
+    pub processes: Arc<Vec<ProcessInfo>>,
     pub system: SystemTotals,
     /// How long the source took to collect this sample.
     pub sample_cost: Duration,
+    /// CPU, memory, disk, network and GPU history for the Performance page.
+    pub perf: Arc<crate::perf::PerfData>,
 }

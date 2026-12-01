@@ -50,13 +50,27 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
   `ProcExtras` (command line, user, description/company, platform, elevated, UAC
   virtualization, DEP), fetched once per process, ≤30 ms per sample, only while
   `Demand::extras` (nothing sets it yet; the Details page will), cleared when off.
+- `src/perf/` — Performance page data. `PerfCollector` (owned by the sampler) turns each
+  sample into `PerfData` (60-point `Series` per graph): CPU total/per-core, memory,
+  `disks.rs` (`IOCTL_DISK_PERFORMANCE` on `\\.\PhysicalDriveN` opened with no access,
+  so no admin; model/bus/SSD via `IOCTL_STORAGE_QUERY_PROPERTY`; letters via
+  `IOCTL_STORAGE_GET_DEVICE_NUMBER`), `network.rs` (hardware adapters with a connector,
+  not filters; `GetIfEntry2` per sample, `GetIfTable2` + `GetAdaptersAddresses` every
+  30 samples), `gpu.rs` (PDH `GPU Engine` / `GPU Adapter Memory` wildcard counters,
+  names and sizes via D3DKMT; only exists while the page is visible), `info.rs`
+  (static CPU/memory facts: registry, `GetLogicalProcessorInformationEx`, SMBIOS type
+  17; gathered once by the page on a thread). Pure parsers (`rates`,
+  `parse_engine`, `parse_processor_info`, `parse_smbios_memory`) have unit tests.
 - `src/sampler.rs` — background thread. Computes per-process CPU % (normalized to
   logical cores: `Δcpu / (Δwall × cores) × 100`) and disk B/s from deltas, keyed by
   (PID, start_time) so a reused PID never produces a bogus delta. Publishes
   `Arc<Snapshot>` behind a `Mutex` (lock held only for the swap). Control channel:
-  `SetInterval`, `SetDemand`, `RefreshNow` (via cloneable `Refresher`), `Stop`. With an
-  empty `Demand` the thread blocks on the channel (no polling); on resume it resets its
-  deltas, takes an unpublished priming sample, and publishes 250 ms later.
+  `SetInterval`, `SetDemand`, `RefreshNow` (via cloneable `Refresher`), `Stop`. It
+  samples every interval regardless of page (system counters feed the Performance
+  history); the process list is read only while `Demand` wants it (otherwise the last
+  list is carried forward via `Arc`), and the UI is notified only when `Demand::any()`.
+  When processes become wanted again it resets its deltas, takes an unpublished
+  priming sample, and publishes 250 ms later.
 - `src/model.rs` — immutable `Snapshot`, `ProcessInfo` (+ `ProcCounters`,
   `Option<Arc<ProcExtras>>`), `SystemTotals` (+ commit, cache, pools, handles, threads).
 - `src/view.rs` — snapshot → table rows. PID 0 (System Idle Process) is in the snapshot
@@ -74,6 +88,11 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
   only overtakes its predecessor when `REORDER_RATIO`× bigger. Double-click a group
   drills into its processes (breadcrumb / Backspace / mouse-back to return). Clicking
   a tile selects the `RowId` and scrolls the table to it.
+- `src/pages/performance.rs` — Performance page: device rail with sparklines (CPU,
+  Memory, Disk N, adapters, GPU N), graphs drawn as egui meshes/lines (newest at the
+  right, `HISTORY` slots), CPU overall / per-logical-processor toggle, details grids.
+  Demands processes (compressed memory = "Memory Compression" working set) and
+  `performance` (current clock via `CallNtPowerInformation`, GPU counters).
 - `src/pages/processes.rs` — Processes page: totals panel (incl. committed memory,
   threads, handles), mode buttons + filter, treemap, table (row tooltip with the
   process's counters; "Suspended" marker), context menus.
@@ -150,4 +169,9 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
   machine (CI prints the runner's timing). The folder tree sorts by size only. Hard
   links are counted once (first name); sparse alternate streams count their real
   allocation. The walk can't see files the user has no access to (reported as a count).
-- Next planned step: Phase 3, the Performance page (see `PLAN.md`).
+- Performance page: CPU "Speed" is the power manager's current MHz (can read flat on some
+  CPUs, unlike Task Manager's counter-based value). No memory composition breakdown
+  (modified/standby need admin-only queries); the bar shows in use vs available. GPU
+  engines are grouped by type (busiest engine of each type). Per-process network/GPU
+  columns are Phase 5. Graph look not yet checked on a real machine.
+- Next planned step: Phase 4, Details + Services (see `PLAN.md`).

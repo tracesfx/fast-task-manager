@@ -85,9 +85,53 @@ pub fn count(n: u64) -> String {
     out
 }
 
+/// A network rate in bits per second: `0 Kbps`, `8.4 Kbps`, `12.3 Mbps`.
+pub fn bits(bps: f64) -> String {
+    if bps >= 1e9 {
+        format!("{:.1} Gbps", bps / 1e9)
+    } else if bps >= 1e6 {
+        format!("{:.1} Mbps", bps / 1e6)
+    } else {
+        format!("{:.1} Kbps", bps / 1e3)
+    }
+}
+
+/// A transfer rate in bytes per second, always with a unit: `0 KB/s`.
+pub fn byte_rate(bps: f64) -> String {
+    if bps >= MIB * 1024.0 {
+        format!("{:.1} GB/s", bps / (MIB * 1024.0))
+    } else if bps >= MIB {
+        format!("{:.1} MB/s", bps / MIB)
+    } else {
+        format!("{:.0} KB/s", bps / KIB)
+    }
+}
+
+/// Up time as Task Manager shows it: `D:HH:MM:SS`.
+pub fn uptime(secs: u64) -> String {
+    format!(
+        "{}:{:02}:{:02}:{:02}",
+        secs / 86_400,
+        (secs % 86_400) / 3_600,
+        (secs % 3_600) / 60,
+        secs % 60
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rates_and_uptime() {
+        assert_eq!(bits(0.0), "0.0 Kbps");
+        assert_eq!(bits(8_400.0), "8.4 Kbps");
+        assert_eq!(bits(12_300_000.0), "12.3 Mbps");
+        assert_eq!(bits(2.5e9), "2.5 Gbps");
+        assert_eq!(byte_rate(0.0), "0 KB/s");
+        assert_eq!(byte_rate(3.0 * MIB), "3.0 MB/s");
+        assert_eq!(uptime(90_061), "1:01:01:01");
+    }
 
     #[test]
     fn counts_have_separators() {

@@ -331,13 +331,18 @@ fn memory(system: &mut SystemTotals) {
         system.nonpaged_pool = perf.KernelNonpaged as u64 * page;
         system.handles = perf.HandleCount;
         system.threads = perf.ThreadCount;
+        system.processes = perf.ProcessCount;
     }
 }
 
 impl ProcessSource for NtSource {
-    fn sample(&mut self, out: &mut RawSample) {
+    fn sample(&mut self, out: &mut RawSample, processes: bool) {
         self.cpu(&mut out.system);
-        self.processes(&mut out.processes);
+        if processes {
+            self.processes(&mut out.processes);
+        } else {
+            out.processes.clear();
+        }
         memory(&mut out.system);
     }
 }
@@ -358,7 +363,7 @@ mod tests {
     fn samples_this_process() {
         let mut src = NtSource::new();
         let mut raw = RawSample::default();
-        src.sample(&mut raw);
+        src.sample(&mut raw, true);
         let me = std::process::id();
         let p = raw.processes.iter().find(|p| p.pid == me).expect("own process missing");
         assert!(p.counters.threads >= 1);
@@ -390,11 +395,11 @@ mod tests {
     fn sample_cost_vs_sysinfo() {
         fn avg(src: &mut dyn ProcessSource) -> (Duration, usize) {
             let mut raw = RawSample::default();
-            src.sample(&mut raw); // warm caches (exe paths)
+            src.sample(&mut raw, true); // warm caches (exe paths)
             let started = std::time::Instant::now();
             const N: u32 = 20;
             for _ in 0..N {
-                src.sample(&mut raw);
+                src.sample(&mut raw, true);
             }
             (started.elapsed() / N, raw.processes.len())
         }
@@ -409,14 +414,14 @@ mod tests {
         let mut src = NtSource::new();
         let mut raw = RawSample::default();
         let me = std::process::id();
-        src.sample(&mut raw);
+        src.sample(&mut raw, true);
         let before = raw.processes.iter().find(|p| p.pid == me).unwrap().cpu_time;
         let spin = std::time::Instant::now();
         let mut x = 0u64;
         while spin.elapsed() < Duration::from_millis(200) {
             x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
         }
-        src.sample(&mut raw);
+        src.sample(&mut raw, true);
         let after = raw.processes.iter().find(|p| p.pid == me).unwrap().cpu_time;
         assert!(after > before, "{before:?} -> {after:?}");
         assert!(raw.system.cpu_percent > 0.0);

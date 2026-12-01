@@ -76,7 +76,7 @@ New module `src/disk/`:
 - `model::ProcessInfo` keeps the hot fields. The rest goes in an optional `Arc<ProcExtras>` so the snapshot stays small.
 - Keep `SysinfoSource` for one release behind a `--sysinfo` flag for A/B comparison, then drop the sysinfo dependency to shrink the binary.
 
-## Phase 3: Performance page
+## Phase 3: Performance page — done
 
 - **Left rail:** CPU, Memory, each disk, each network adapter, and each GPU, each with a sparkline. **Right:** a large graph plus a details grid.
 - **History:** ring buffers of 60 points, matching Task Manager.

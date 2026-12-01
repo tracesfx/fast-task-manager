@@ -3,20 +3,23 @@
 //! cost nothing.
 
 pub mod disk;
+pub mod performance;
 pub mod processes;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
     Processes,
+    Performance,
     Disk,
 }
 
 impl Page {
-    pub const ALL: [Page; 2] = [Page::Processes, Page::Disk];
+    pub const ALL: [Page; 3] = [Page::Processes, Page::Performance, Page::Disk];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Processes => "Processes",
+            Self::Performance => "Performance",
             Self::Disk => "Disk usage",
         }
     }
@@ -25,6 +28,7 @@ impl Page {
     pub fn id(self) -> &'static str {
         match self {
             Self::Processes => "processes",
+            Self::Performance => "performance",
             Self::Disk => "disk",
         }
     }

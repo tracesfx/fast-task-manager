@@ -4,8 +4,10 @@
 //! publishes an immutable `Arc<Snapshot>`. Readers only ever lock long enough
 //! to clone the `Arc`, so the UI never waits on a poll.
 //!
-//! Sampling is demand-driven: while no visible page needs process data the
-//! thread blocks on its control channel and costs nothing.
+//! Sampling is demand-driven: the process list is read only while a visible
+//! page needs it, and the UI is only woken for a new snapshot when some
+//! visible page uses it. System counters (CPU, memory, disks, network) are
+//! read every interval regardless, to keep the Performance page's history.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -14,6 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::model::{ProcessInfo, Snapshot};
+use crate::perf::{PerfCollector, PerfData};
 use crate::source::extras::ExtrasCache;
 use crate::source::{ProcessSource, RawSample};
 
@@ -30,10 +33,17 @@ pub struct Demand {
     pub processes: bool,
     /// Per-process `ProcExtras` (command line, user, ...). Implies `processes`.
     pub extras: bool,
+    /// The Performance page is visible (current CPU clock, GPU counters).
+    pub performance: bool,
 }
 
 impl Demand {
+    /// Whether a visible page uses snapshots at all.
     fn any(self) -> bool {
+        self.processes || self.extras || self.performance
+    }
+
+    fn wants_processes(self) -> bool {
         self.processes || self.extras
     }
 }
@@ -79,43 +89,38 @@ impl SamplerHandle {
                 let mut sampler = Sampler::new(source);
                 let mut interval = interval;
                 let mut demand = demand;
+                let mut prime = false;
                 loop {
-                    if !demand.any() {
-                        // Nothing visible needs data: sleep until told otherwise.
-                        match ctrl_rx.recv() {
+                    if prime {
+                        // Process rates across a pause would be averages over
+                        // minutes: take a fresh baseline, then the real sample.
+                        prime = false;
+                        sampler.reset();
+                        sampler.next_snapshot(demand, false);
+                        match ctrl_rx.recv_timeout(PRIME_WAIT) {
+                            Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                             Ok(Control::SetInterval(d)) => interval = d,
-                            Ok(Control::SetDemand(d)) => {
-                                demand = d;
-                                if demand.any() {
-                                    // Rates across the pause would be averages over
-                                    // minutes; start over from a fresh baseline.
-                                    sampler.reset();
-                                    sampler.next_snapshot(demand);
-                                    match ctrl_rx.recv_timeout(PRIME_WAIT) {
-                                        Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                                        Ok(Control::SetInterval(d)) => interval = d,
-                                        Ok(Control::SetDemand(d)) => demand = d,
-                                        Ok(Control::RefreshNow) | Err(RecvTimeoutError::Timeout) => {}
-                                    }
-                                }
-                            }
-                            Ok(Control::RefreshNow) => {}
-                            Ok(Control::Stop) | Err(_) => break,
+                            Ok(Control::SetDemand(d)) => demand = d,
+                            Ok(Control::RefreshNow) | Err(RecvTimeoutError::Timeout) => {}
                         }
-                        continue;
                     }
 
                     let started = Instant::now();
-                    let snapshot = Arc::new(sampler.next_snapshot(demand));
+                    let snapshot = Arc::new(sampler.next_snapshot(demand, true));
                     // Swap under the lock, drop the old snapshot outside it.
                     let old = std::mem::replace(&mut *shared.lock().unwrap(), snapshot);
                     drop(old);
-                    notify();
+                    if demand.any() {
+                        notify();
+                    }
 
                     let wait = interval.saturating_sub(started.elapsed());
                     match ctrl_rx.recv_timeout(wait) {
                         Ok(Control::SetInterval(d)) => interval = d,
-                        Ok(Control::SetDemand(d)) => demand = d,
+                        Ok(Control::SetDemand(d)) => {
+                            prime = d.wants_processes() && !demand.wants_processes();
+                            demand = d;
+                        }
                         Ok(Control::RefreshNow) => {}
                         Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                         Err(RecvTimeoutError::Timeout) => {}
@@ -176,6 +181,10 @@ struct Sampler<S> {
     last_sampled_at: Option<Instant>,
     seq: u64,
     extras: ExtrasCache,
+    perf: PerfCollector,
+    last_perf: Arc<PerfData>,
+    /// The last process list read, reused while nobody wants a new one.
+    last_processes: Arc<Vec<ProcessInfo>>,
 }
 
 impl<S: ProcessSource> Sampler<S> {
@@ -188,6 +197,9 @@ impl<S: ProcessSource> Sampler<S> {
             last_sampled_at: None,
             seq: 0,
             extras: ExtrasCache::default(),
+            perf: PerfCollector::new(),
+            last_perf: Arc::default(),
+            last_processes: Arc::default(),
         }
     }
 
@@ -197,9 +209,11 @@ impl<S: ProcessSource> Sampler<S> {
         self.last_sampled_at = None;
     }
 
-    fn next_snapshot(&mut self, demand: Demand) -> Snapshot {
+    /// Takes a sample. `record` adds it to the performance history (off for
+    /// priming samples, which only set the process baseline).
+    fn next_snapshot(&mut self, demand: Demand, record: bool) -> Snapshot {
         let started = Instant::now();
-        self.source.sample(&mut self.raw);
+        self.source.sample(&mut self.raw, demand.wants_processes());
         let sampled_at = Instant::now();
         let sample_cost = sampled_at - started;
 
@@ -269,6 +283,13 @@ impl<S: ProcessSource> Sampler<S> {
             self.extras.clear();
         }
 
+        if record {
+            self.last_perf = Arc::new(self.perf.update(&self.raw.system, &processes, demand.performance));
+        }
+        if demand.wants_processes() {
+            self.last_processes = Arc::new(processes);
+        }
+
         self.seq += 1;
         Snapshot {
             seq: self.seq,
@@ -276,9 +297,10 @@ impl<S: ProcessSource> Sampler<S> {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
-            processes,
+            processes: Arc::clone(&self.last_processes),
             system: self.raw.system.clone(),
             sample_cost,
+            perf: Arc::clone(&self.last_perf),
         }
     }
 }
