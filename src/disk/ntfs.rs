@@ -193,7 +193,7 @@ fn parse_file_name(attr: &[u8], out: &mut Record) {
     out.name_rank = rank;
     out.name.clear();
     out.name
-        .extend(name.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
+        .extend(name.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)));
 }
 
 fn parse_data(attr: &[u8]) -> Option<DataAttr> {
