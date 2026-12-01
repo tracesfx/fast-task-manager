@@ -65,7 +65,7 @@ New module `src/disk/`:
   - Arena aggregation, extension stats, delete propagation, nested layout.
   - The CI runner is elevated, so add an integration test that scans the runner's C: through both paths and checks that the totals roughly agree.
 
-## Phase 2: Native backend (`NtQuerySystemInformation`)
+## Phase 2: Native backend (`NtQuerySystemInformation`) — done
 
 - `src/source/nt_source.rs` implements `ProcessSource`. From one call it reads name, PID, parent, create time, kernel and user time, handle and thread counts, session ID, working set (current and peak), private bytes, paged and non-paged pool, page faults, I/O counts and bytes, base priority, and thread states (used to detect "Suspended").
 - Separate cached lookups for the exe path (`QueryFullProcessImageNameW`).

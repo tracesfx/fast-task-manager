@@ -192,8 +192,31 @@ impl ProcessesPage {
                 format::bytes(sys.total_memory),
                 mem_frac * 100.0
             ));
+            if sys.commit_limit > 0 {
+                ui.separator();
+                ui.label(format!(
+                    "Committed {} / {}",
+                    format::bytes(sys.commit_total),
+                    format::bytes(sys.commit_limit)
+                ))
+                .on_hover_text(format!(
+                    "Cached {}  ·  Paged pool {}  ·  Non-paged pool {}",
+                    format::bytes(sys.cached),
+                    format::bytes(sys.paged_pool),
+                    format::bytes(sys.nonpaged_pool)
+                ));
+            }
             ui.separator();
-            ui.label(format!("{} processes", snap.processes.len()));
+            if sys.threads > 0 {
+                ui.label(format!(
+                    "{} processes  ·  {} threads  ·  {} handles",
+                    format::count(snap.processes.len() as u64),
+                    format::count(u64::from(sys.threads)),
+                    format::count(u64::from(sys.handles))
+                ));
+            } else {
+                ui.label(format!("{} processes", snap.processes.len()));
+            }
             ui.separator();
             ui.label(format!(
                 "sample took {:.1} ms",
@@ -337,6 +360,14 @@ impl ProcessesPage {
             RowKind::Process(i) => (Metrics::of(&procs[i]), 1),
         };
         let is_aggregate = count > 1;
+        // The process behind a single-process row, for its details.
+        let single = match row.kind {
+            RowKind::Process(i) => Some(&procs[i]),
+            RowKind::Group(g) => match self.view.groups[g].members.as_slice() {
+                [i] => Some(&procs[*i]),
+                _ => None,
+            },
+        };
 
         table_row.col(|ui| {
             ui.add_space(f32::from(row.depth) * INDENT);
@@ -359,6 +390,9 @@ impl ProcessesPage {
                 text = text.weak();
             }
             ui.label(text);
+            if single.is_some_and(|p| p.counters.suspended) {
+                ui.weak("Suspended");
+            }
         });
         table_row.col(|ui| {
             if !is_aggregate {
@@ -389,7 +423,10 @@ impl ProcessesPage {
             }
         });
 
-        let response = table_row.response();
+        let mut response = table_row.response();
+        if let Some(p) = single {
+            response = response.on_hover_ui(|ui| process_tooltip(ui, p));
+        }
         if action.is_none() {
             if response.double_clicked() && row.expander.is_some() {
                 *action = Some(UiAction::Toggle(id.clone()));
@@ -518,6 +555,38 @@ impl ProcessesPage {
             }
         }
     }
+}
+
+/// Details of one process from the native backend's counters.
+fn process_tooltip(ui: &mut egui::Ui, p: &crate::model::ProcessInfo) {
+    let c = &p.counters;
+    if c.threads == 0 {
+        return; // sysinfo backend: no counters
+    }
+    egui::Grid::new("proc_tip").num_columns(2).spacing([16.0, 2.0]).show(ui, |ui| {
+        let mut row = |k: &str, v: String| {
+            ui.weak(k);
+            ui.label(v);
+            ui.end_row();
+        };
+        let cpu = p.cpu_time.as_secs();
+        row("CPU time", format::elapsed(cpu));
+        row("Memory (private working set)", format::mem(c.private_working_set));
+        row("Peak working set", format::mem(c.peak_working_set));
+        row("Paged / non-paged pool", format!("{} / {}", format::bytes(c.paged_pool), format::bytes(c.nonpaged_pool)));
+        row("Page faults", format::count(u64::from(c.page_faults)));
+        row("Threads", format::count(u64::from(c.threads)));
+        row("Handles", format::count(u64::from(c.handles)));
+        row("Base priority", c.base_priority.to_string());
+        row("Session", c.session_id.to_string());
+        row(
+            "I/O reads / writes / other",
+            format!("{} / {} / {}", format::count(c.read_ops), format::count(c.write_ops), format::count(c.other_ops)),
+        );
+        if c.suspended {
+            row("Status", "Suspended".into());
+        }
+    });
 }
 
 fn right(ui: &mut egui::Ui, text: String) {

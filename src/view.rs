@@ -363,9 +363,11 @@ impl ViewState {
         group_apps(&snap.processes, &self.matches(snap))
     }
 
+    /// Which processes are shown. The System Idle Process (PID 0) never is:
+    /// its "CPU" is idle time, and Task Manager leaves it off this view too.
     fn matches(&self, snap: &Snapshot) -> Vec<bool> {
         let filter = Filter::new(&self.filter);
-        snap.processes.iter().map(|p| filter.matches(p)).collect()
+        snap.processes.iter().map(|p| p.pid != 0 && filter.matches(p)).collect()
     }
 
     pub fn build(&mut self, snap: &Snapshot) -> View {
@@ -678,11 +680,8 @@ mod tests {
             name: name.to_owned(),
             exe: Some(PathBuf::from(format!(r"C:\Apps\{name}"))),
             cpu_percent: cpu,
-            working_set: 0,
-            private_bytes: 0,
-            disk_read_per_sec: 0,
-            disk_write_per_sec: 0,
             start_time: start,
+            ..Default::default()
         }
     }
 
@@ -702,6 +701,17 @@ mod tests {
                 RowKind::Group(g) => view.groups[g].min_pid,
             })
             .collect()
+    }
+
+    #[test]
+    fn idle_process_is_never_shown() {
+        let s = snap(1, vec![proc(0, None, "System Idle Process", 95.0, 0), proc(4, None, "System", 1.0, 0)]);
+        for mode in [ViewMode::Apps, ViewMode::Tree, ViewMode::Processes] {
+            let mut st = ViewState { mode, ..Default::default() };
+            let v = st.build(&s);
+            assert_eq!(pids(&v, &s), [4], "{mode:?}");
+        }
+        assert_eq!(ViewState::default().app_groups(&s).len(), 1);
     }
 
     #[test]

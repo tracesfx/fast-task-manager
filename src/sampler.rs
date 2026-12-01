@@ -14,22 +14,27 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::model::{ProcessInfo, Snapshot};
+use crate::source::extras::ExtrasCache;
 use crate::source::{ProcessSource, RawSample};
 
 /// How long to wait after a priming sample before the first real one, so the
 /// first published rates are measured over a short, recent window.
 const PRIME_WAIT: Duration = Duration::from_millis(250);
+/// Time per sample spent fetching extras for processes not seen before.
+const EXTRAS_BUDGET: Duration = Duration::from_millis(30);
 
 /// What the visible UI needs from the sampler.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Demand {
     /// Per-process data and system totals (the Processes page).
     pub processes: bool,
+    /// Per-process `ProcExtras` (command line, user, ...). Implies `processes`.
+    pub extras: bool,
 }
 
 impl Demand {
     fn any(self) -> bool {
-        self.processes
+        self.processes || self.extras
     }
 }
 
@@ -85,7 +90,7 @@ impl SamplerHandle {
                                     // Rates across the pause would be averages over
                                     // minutes; start over from a fresh baseline.
                                     sampler.reset();
-                                    sampler.next_snapshot();
+                                    sampler.next_snapshot(demand);
                                     match ctrl_rx.recv_timeout(PRIME_WAIT) {
                                         Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                                         Ok(Control::SetInterval(d)) => interval = d,
@@ -101,7 +106,7 @@ impl SamplerHandle {
                     }
 
                     let started = Instant::now();
-                    let snapshot = Arc::new(sampler.next_snapshot());
+                    let snapshot = Arc::new(sampler.next_snapshot(demand));
                     // Swap under the lock, drop the old snapshot outside it.
                     let old = std::mem::replace(&mut *shared.lock().unwrap(), snapshot);
                     drop(old);
@@ -170,6 +175,7 @@ struct Sampler<S> {
     next_prev: HashMap<u32, PrevCounters>,
     last_sampled_at: Option<Instant>,
     seq: u64,
+    extras: ExtrasCache,
 }
 
 impl<S: ProcessSource> Sampler<S> {
@@ -181,6 +187,7 @@ impl<S: ProcessSource> Sampler<S> {
             next_prev: HashMap::new(),
             last_sampled_at: None,
             seq: 0,
+            extras: ExtrasCache::default(),
         }
     }
 
@@ -190,7 +197,7 @@ impl<S: ProcessSource> Sampler<S> {
         self.last_sampled_at = None;
     }
 
-    fn next_snapshot(&mut self) -> Snapshot {
+    fn next_snapshot(&mut self, demand: Demand) -> Snapshot {
         let started = Instant::now();
         self.source.sample(&mut self.raw);
         let sampled_at = Instant::now();
@@ -239,14 +246,28 @@ impl<S: ProcessSource> Sampler<S> {
                 name: p.name,
                 exe: p.exe,
                 cpu_percent,
+                cpu_time: p.cpu_time,
                 working_set: p.working_set,
                 private_bytes: p.private_bytes,
                 disk_read_per_sec: read_rate,
                 disk_write_per_sec: write_rate,
                 start_time: p.start_time,
+                counters: p.counters,
+                extras: None,
             });
         }
         std::mem::swap(&mut self.prev, &mut self.next_prev);
+
+        if demand.extras {
+            let deadline = Instant::now() + EXTRAS_BUDGET;
+            self.extras.begin();
+            for p in &mut processes {
+                p.extras = self.extras.get(p.pid, p.start_time, p.exe.as_deref(), deadline);
+            }
+            self.extras.end();
+        } else if !self.extras.is_empty() {
+            self.extras.clear();
+        }
 
         self.seq += 1;
         Snapshot {

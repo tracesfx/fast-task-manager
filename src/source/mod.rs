@@ -5,15 +5,22 @@
 //! samples, so a backend only has to read counters. This maps directly onto
 //! `NtQuerySystemInformation(SystemProcessInformation)`, which returns
 //! KernelTime/UserTime and I/O transfer counts per process.
+//!
+//! `NtSource` is the default backend. `SysinfoSource` stays available for
+//! comparison (`--sysinfo`).
 
+pub mod extras;
+mod handle;
+mod nt_source;
 mod sysinfo_source;
 
+pub use nt_source::NtSource;
 pub use sysinfo_source::SysinfoSource;
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::model::SystemTotals;
+use crate::model::{ProcCounters, SystemTotals};
 
 #[derive(Clone, Debug)]
 pub struct RawProcess {
@@ -31,6 +38,8 @@ pub struct RawProcess {
     pub write_bytes_total: u64,
     /// Seconds since the Unix epoch; 0 if unknown.
     pub start_time: u64,
+    /// Values used as-is (counts, pools, cumulative I/O operations).
+    pub counters: ProcCounters,
 }
 
 #[derive(Debug, Default)]
@@ -45,4 +54,10 @@ pub trait ProcessSource: Send {
     /// Refresh all data and write it into `out`, reusing its allocations.
     /// `out` is cleared by the implementation.
     fn sample(&mut self, out: &mut RawSample);
+}
+
+impl ProcessSource for Box<dyn ProcessSource> {
+    fn sample(&mut self, out: &mut RawSample) {
+        (**self).sample(out);
+    }
 }

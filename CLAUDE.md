@@ -15,7 +15,8 @@ Goals: idle under ~1% CPU and ~50 MB RAM; the UI never blocks on polling.
 - Release profile: `lto = "fat"`, `opt-level = 3`, `codegen-units = 1`, `panic = "abort"`, `strip = true`.
   Release builds hide the console (`windows_subsystem = "windows"`).
 - sysinfo is built with `default-features = false, features = ["system"]` (no rayon pool).
-  0.34 is the minimum: `Process::accumulated_cpu_time` doesn't exist in 0.33.
+  0.34 is the minimum: `Process::accumulated_cpu_time` doesn't exist in 0.33. It is only
+  the `--sysinfo` A/B fallback now; drop it once the native backend has proven itself.
 - Checks: `cargo clippy --all-targets` (currently clean), `cargo test` (unit tests next to
   the code; `disk::tests` scans real folders, and `mft_scan_finds_fresh_files` reads the
   whole C: MFT when elevated, else skips). `.github/workflows/ci.yml` runs both on
@@ -36,9 +37,19 @@ visible page does work: switching pages sends the sampler a new `Demand`, and pa
 free their data on hide. See `PLAN.md` for the phased roadmap.
 
 - `src/source/` — `ProcessSource` trait. Backends report **raw cumulative counters**
-  (CPU time, total bytes read/written), not rates, into a reused `RawSample` buffer.
-  `SysinfoSource` is the only backend; the plan is a `NtQuerySystemInformation`
-  backend later. Exception: system CPU % / per-core % come pre-computed.
+  (CPU time, total bytes read/written), not rates, into a reused `RawSample` buffer,
+  plus `ProcCounters` used as-is (threads, handles, session, pools, private working
+  set, page faults, I/O op counts, suspended). Exception: system CPU % / per-core %
+  come pre-computed. `NtSource` (default): one `NtQuerySystemInformation
+  (SystemProcessInformation)` call per sample with its own full x64 struct layout
+  (const-asserted offsets); name + exe path cached per (PID, start time), so the only
+  per-process query is `QueryFullProcessImageNameW` once per process lifetime. CPU from
+  `SystemProcessorPerformanceInformation` deltas (current processor group only, so ≤64
+  cores), memory from `GlobalMemoryStatusEx` + `GetPerformanceInfo`. `SysinfoSource`:
+  `--sysinfo` flag, leaves `ProcCounters` zeroed. `extras.rs`: `ExtrasCache` of
+  `ProcExtras` (command line, user, description/company, platform, elevated, UAC
+  virtualization, DEP), fetched once per process, ≤30 ms per sample, only while
+  `Demand::extras` (nothing sets it yet; the Details page will), cleared when off.
 - `src/sampler.rs` — background thread. Computes per-process CPU % (normalized to
   logical cores: `Δcpu / (Δwall × cores) × 100`) and disk B/s from deltas, keyed by
   (PID, start_time) so a reused PID never produces a bogus delta. Publishes
@@ -46,8 +57,10 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
   `SetInterval`, `SetDemand`, `RefreshNow` (via cloneable `Refresher`), `Stop`. With an
   empty `Demand` the thread blocks on the channel (no polling); on resume it resets its
   deltas, takes an unpublished priming sample, and publishes 250 ms later.
-- `src/model.rs` — immutable `Snapshot`, `ProcessInfo`, `SystemTotals`.
-- `src/view.rs` — snapshot → table rows. Modes: Apps (grouped by lowercase exe path,
+- `src/model.rs` — immutable `Snapshot`, `ProcessInfo` (+ `ProcCounters`,
+  `Option<Arc<ProcExtras>>`), `SystemTotals` (+ commit, cache, pools, handles, threads).
+- `src/view.rs` — snapshot → table rows. PID 0 (System Idle Process) is in the snapshot
+  but never in this view or the treemap (its CPU is idle time). Modes: Apps (grouped by lowercase exe path,
   falling back to `name:<name>`), Tree (parent/child), Processes (flat). Filtering,
   sorting, and `ViewState` (persists across snapshots).
 - `src/actions.rs` — end process/group/tree, set priority, open file location
@@ -61,8 +74,9 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
   only overtakes its predecessor when `REORDER_RATIO`× bigger. Double-click a group
   drills into its processes (breadcrumb / Backspace / mouse-back to return). Clicking
   a tile selects the `RowId` and scrolls the table to it.
-- `src/pages/processes.rs` — Processes page: totals panel, mode buttons + filter,
-  treemap, table, context menus.
+- `src/pages/processes.rs` — Processes page: totals panel (incl. committed memory,
+  threads, handles), mode buttons + filter, treemap, table (row tooltip with the
+  process's counters; "Suspended" marker), context menus.
 - `src/disk/` — WizTree-style disk usage. `tree.rs`: `DiskTree` arena (48-byte `Node`,
   one name pool, CSR children sorted largest first, extension stats, top-1000 files;
   `remove` subtracts a deleted node up its ancestors). `mft.rs` + `ntfs.rs`: raw MFT
@@ -136,5 +150,4 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
   machine (CI prints the runner's timing). The folder tree sorts by size only. Hard
   links are counted once (first name); sparse alternate streams count their real
   allocation. The walk can't see files the user has no access to (reported as a count).
-- Next planned step (Phase 2): a `NtQuerySystemInformation` backend implementing
-  `ProcessSource`.
+- Next planned step: Phase 3, the Performance page (see `PLAN.md`).

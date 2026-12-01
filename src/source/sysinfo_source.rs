@@ -51,6 +51,8 @@ impl ProcessSource for SysinfoSource {
                 read_bytes_total: disk.total_read_bytes,
                 write_bytes_total: disk.total_written_bytes,
                 start_time: p.start_time(),
+                // sysinfo doesn't expose these; only the native backend fills them.
+                counters: Default::default(),
             }
         }));
 

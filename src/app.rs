@@ -17,7 +17,7 @@ use crate::pages::Page;
 use crate::sampler::{Demand, SamplerHandle};
 use crate::settings::Settings;
 use crate::shell;
-use crate::source::SysinfoSource;
+use crate::source::{NtSource, ProcessSource, SysinfoSource};
 use crate::toasts::{Notifier, Toasts};
 
 struct RunDialog {
@@ -40,13 +40,24 @@ pub struct TaskManagerApp {
 }
 
 impl TaskManagerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, page: Page, elevated: bool) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        settings: Settings,
+        page: Page,
+        elevated: bool,
+        use_sysinfo: bool,
+    ) -> Self {
         let ctx = cc.egui_ctx.clone();
         let toasts = Toasts::new(&ctx);
         let demand = demand_for(page);
         let repaint_ctx = ctx.clone();
+        let source: Box<dyn ProcessSource> = if use_sysinfo {
+            Box::new(SysinfoSource::new())
+        } else {
+            Box::new(NtSource::new())
+        };
         let sampler = SamplerHandle::spawn(
-            SysinfoSource::new(),
+            source,
             Duration::from_millis(settings.interval_ms),
             demand,
             move || repaint_ctx.request_repaint(),
@@ -258,6 +269,8 @@ impl Drop for TaskManagerApp {
 fn demand_for(page: Page) -> Demand {
     Demand {
         processes: page == Page::Processes,
+        // Nothing shows per-process extras yet (the Details page will).
+        extras: false,
     }
 }
 

@@ -25,6 +25,7 @@ jobs:
       - name: Test
         run: cargo test --locked
 
-      # Prints how long a raw MFT read of the runner's C: drive takes.
-      - name: Disk scan timing
-        run: cargo test --locked mft_scan_finds_fresh_files -- --nocapture
+      # Prints how long a raw MFT read of the runner's C: drive takes, and the
+      # per-sample cost of the native and sysinfo process backends.
+      - name: Timing
+        run: cargo test --locked -- --nocapture mft_scan_finds_fresh_files sample_cost_vs_sysinfo

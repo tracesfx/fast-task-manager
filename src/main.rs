@@ -24,6 +24,8 @@ use settings::Settings;
 fn main() -> eframe::Result {
     let settings = Settings::load();
     let page = page_arg().unwrap_or(settings.default_page);
+    // A/B switch: sample with the sysinfo crate instead of the native backend.
+    let use_sysinfo = std::env::args().any(|a| a == "--sysinfo");
     let elevated = shell::is_elevated();
     let title = if elevated {
         "Fast Task Manager (Administrator)"
@@ -46,7 +48,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Fast Task Manager",
         options,
-        Box::new(move |cc| Ok(Box::new(app::TaskManagerApp::new(cc, settings, page, elevated)))),
+        Box::new(move |cc| Ok(Box::new(app::TaskManagerApp::new(cc, settings, page, elevated, use_sysinfo)))),
     )
 }
 
