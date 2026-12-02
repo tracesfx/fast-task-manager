@@ -11,6 +11,7 @@
 
 pub mod extras;
 mod handle;
+pub mod net_trace;
 mod nt_source;
 mod sysinfo_source;
 

@@ -105,7 +105,13 @@ New module `src/disk/`:
   - Services are grouped under `svchost` rows ("Service Host: …").
   - A status column showing Suspended and Efficiency mode.
 
-## Phase 5: Per-process Network and GPU (demand-driven)
+## Phase 5: Per-process Network and GPU (demand-driven) — done
+
+Done as: Details columns GPU, GPU engine, Dedicated/Shared GPU memory, Network,
+Network sent/received; optional GPU % and Network columns on the Processes page
+(right-click a column header). The ETW session is named per PID, so two elevated
+instances don't stop each other's trace; startup stops only sessions whose owner is
+gone.
 
 - **Network:**
   - An ETW real-time session (kernel TCP/IP and UDP events) with a consumer thread aggregating bytes per PID. Network I/O isn't in the process counters, so tracing is the only source.

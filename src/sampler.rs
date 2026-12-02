@@ -8,6 +8,9 @@
 //! page needs it, and the UI is only woken for a new snapshot when some
 //! visible page uses it. System counters (CPU, memory, disks, network) are
 //! read every interval regardless, to keep the Performance page's history.
+//!
+//! Per-process GPU (PDH) and network (ETW trace) data are collected only
+//! while a column showing them is visible (`Demand::gpu` / `Demand::net`).
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -15,10 +18,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::model::{ProcKind, ProcessInfo, Snapshot};
+use crate::model::{NetTrace, ProcGpu, ProcKind, ProcNet, ProcessInfo, Snapshot};
 use crate::services::{self, ServiceEntry};
 use crate::perf::{PerfCollector, PerfData};
 use crate::source::extras::ExtrasCache;
+use crate::source::net_trace::{self, NetTracer};
 use crate::source::{ProcessSource, RawSample};
 
 /// How long to wait after a priming sample before the first real one, so the
@@ -54,6 +58,11 @@ pub struct Demand {
     pub services: bool,
     /// The Services page is visible: refresh services every sample.
     pub services_live: bool,
+    /// Per-process GPU use (a GPU column is visible). Implies `processes`.
+    pub gpu: bool,
+    /// Per-process network traffic (a network column is visible and the
+    /// app is elevated). Implies `processes`.
+    pub net: bool,
 }
 
 impl Demand {
@@ -63,7 +72,7 @@ impl Demand {
     }
 
     fn wants_processes(self) -> bool {
-        self.processes || self.extras
+        self.processes || self.extras || self.gpu || self.net
     }
 }
 
@@ -207,6 +216,14 @@ struct Sampler<S> {
     last_services: Arc<Vec<ServiceEntry>>,
     /// `%SystemRoot%\`, for telling Windows processes apart.
     system_root: String,
+    /// Per-process GPU use from the last sample (reused buffer).
+    gpu: HashMap<u32, ProcGpu>,
+    /// The network trace, while `Demand::net`.
+    net: Option<NetTracer>,
+    net_state: NetTrace,
+    /// Bytes per PID since `net_taken` (reused buffer).
+    net_bytes: HashMap<u32, net_trace::Bytes>,
+    net_taken: Instant,
 }
 
 impl<S: ProcessSource> Sampler<S> {
@@ -224,6 +241,11 @@ impl<S: ProcessSource> Sampler<S> {
             last_processes: Arc::default(),
             last_services: Arc::default(),
             system_root: std::env::var("SystemRoot").map_or_else(|_| r"C:\Windows\".into(), |r| format!("{}\\", r.trim_end_matches('\\'))),
+            gpu: HashMap::new(),
+            net: None,
+            net_state: NetTrace::Off,
+            net_bytes: HashMap::new(),
+            net_taken: Instant::now(),
         }
     }
 
@@ -295,6 +317,8 @@ impl<S: ProcessSource> Sampler<S> {
                 kind: ProcKind::Background,
                 service_label: None,
                 services: Vec::new(),
+                gpu: None,
+                net: None,
             });
         }
         std::mem::swap(&mut self.prev, &mut self.next_prev);
@@ -317,8 +341,29 @@ impl<S: ProcessSource> Sampler<S> {
             self.extras.clear();
         }
 
+        self.update_net(demand.net);
+        if let Some(tracer) = &self.net {
+            tracer.take(&mut self.net_bytes);
+            let now = Instant::now();
+            let secs = (now - self.net_taken).as_secs_f64().max(0.001);
+            self.net_taken = now;
+            for p in &mut processes {
+                let b = self.net_bytes.get(&p.pid).copied().unwrap_or_default();
+                p.net = Some(ProcNet {
+                    sent_per_sec: (b.sent as f64 / secs) as u64,
+                    received_per_sec: (b.received as f64 / secs) as u64,
+                });
+            }
+        }
+
         if record {
-            self.last_perf = Arc::new(self.perf.update(&self.raw.system, &processes, demand.performance));
+            let gpu = demand.gpu.then_some(&mut self.gpu);
+            self.last_perf = Arc::new(self.perf.update(&self.raw.system, &processes, demand.performance, gpu));
+            if demand.gpu {
+                for p in &mut processes {
+                    p.gpu = Some(self.gpu.get(&p.pid).cloned().unwrap_or_default());
+                }
+            }
         }
         if demand.wants_processes() {
             self.last_processes = Arc::new(processes);
@@ -336,6 +381,28 @@ impl<S: ProcessSource> Sampler<S> {
             sample_cost,
             perf: Arc::clone(&self.last_perf),
             services: Arc::clone(&self.last_services),
+            net_trace: self.net_state,
+        }
+    }
+
+    /// Starts or stops the network trace to match demand. A failed start is
+    /// not retried until the demand goes away and comes back.
+    fn update_net(&mut self, wanted: bool) {
+        if !wanted {
+            self.net = None;
+            self.net_state = NetTrace::Off;
+            return;
+        }
+        if self.net_state != NetTrace::Off {
+            return;
+        }
+        match NetTracer::start() {
+            Ok(tracer) => {
+                self.net = Some(tracer);
+                self.net_taken = Instant::now();
+                self.net_state = NetTrace::Running;
+            }
+            Err(code) => self.net_state = NetTrace::Failed(code),
         }
     }
 

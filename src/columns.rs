@@ -2,8 +2,9 @@
 //! displayed, and a sort key quantized to what is displayed (so rows that
 //! look equal never swap places because of hidden precision).
 //!
-//! Columns marked `extras` need `ProcExtras`; while any is visible the page
-//! asks the sampler for them (`Demand::extras`).
+//! Columns whose `source` isn't `Basic` need data the sampler only collects
+//! on demand: `ProcExtras` (`Demand::extras`), GPU counters (`Demand::gpu`)
+//! or the network trace (`Demand::net`, admin only).
 
 use std::cmp::Ordering;
 
@@ -45,6 +46,25 @@ pub enum Col {
     Company,
     Path,
     CommandLine,
+    Gpu,
+    GpuEngine,
+    GpuDedicated,
+    GpuShared,
+    Network,
+    NetSent,
+    NetReceived,
+}
+
+/// Where a column's data comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Every sample.
+    Basic,
+    /// `ProcExtras`.
+    Extras,
+    Gpu,
+    /// The ETW network trace; needs admin.
+    Net,
 }
 
 pub struct ColDef {
@@ -55,47 +75,54 @@ pub struct ColDef {
     pub width: f32,
     /// Numbers are right-aligned and sort descending first.
     pub numeric: bool,
-    pub extras: bool,
+    pub source: Source,
 }
 
-const fn c(col: Col, id: &'static str, label: &'static str, width: f32, numeric: bool, extras: bool) -> ColDef {
-    ColDef { col, id, label, width, numeric, extras }
+const fn c(col: Col, id: &'static str, label: &'static str, width: f32, numeric: bool, source: Source) -> ColDef {
+    ColDef { col, id, label, width, numeric, source }
 }
 
 pub const ALL: &[ColDef] = &[
-    c(Col::Name, "name", "Name", 200.0, false, false),
-    c(Col::Pid, "pid", "PID", 60.0, true, false),
-    c(Col::Status, "status", "Status", 80.0, false, false),
-    c(Col::User, "user", "User name", 140.0, false, true),
-    c(Col::Session, "session", "Session ID", 70.0, true, false),
-    c(Col::Cpu, "cpu", "CPU", 50.0, true, false),
-    c(Col::CpuTime, "cpu_time", "CPU time", 80.0, true, false),
-    c(Col::PrivateWs, "private_ws", "Memory (private working set)", 110.0, true, false),
-    c(Col::WorkingSet, "working_set", "Working set", 90.0, true, false),
-    c(Col::PeakWs, "peak_ws", "Peak working set", 100.0, true, false),
-    c(Col::Commit, "commit", "Commit size", 90.0, true, false),
-    c(Col::PagedPool, "paged_pool", "Paged pool", 80.0, true, false),
-    c(Col::NonpagedPool, "nonpaged_pool", "NP pool", 70.0, true, false),
-    c(Col::PageFaults, "page_faults", "Page faults", 90.0, true, false),
-    c(Col::BasePriority, "priority", "Base priority", 90.0, false, false),
-    c(Col::Handles, "handles", "Handles", 65.0, true, false),
-    c(Col::Threads, "threads", "Threads", 60.0, true, false),
-    c(Col::IoReads, "io_reads", "I/O reads", 80.0, true, false),
-    c(Col::IoWrites, "io_writes", "I/O writes", 80.0, true, false),
-    c(Col::IoOther, "io_other", "I/O other", 80.0, true, false),
-    c(Col::IoOtherBytes, "io_other_bytes", "I/O other bytes", 100.0, true, false),
-    c(Col::DiskRead, "disk_read", "Disk read", 80.0, true, false),
-    c(Col::DiskWrite, "disk_write", "Disk write", 80.0, true, false),
-    c(Col::ParentPid, "ppid", "Parent PID", 70.0, true, false),
-    c(Col::RunningFor, "running_for", "Running for", 90.0, true, false),
-    c(Col::Platform, "platform", "Architecture", 80.0, false, true),
-    c(Col::Elevated, "elevated", "Elevated", 65.0, false, true),
-    c(Col::Uac, "uac", "UAC virtualization", 110.0, false, true),
-    c(Col::Dep, "dep", "Data Execution Prevention", 90.0, false, true),
-    c(Col::Description, "description", "Description", 220.0, false, true),
-    c(Col::Company, "company", "Company", 160.0, false, true),
-    c(Col::Path, "path", "Image path name", 280.0, false, false),
-    c(Col::CommandLine, "command_line", "Command line", 360.0, false, true),
+    c(Col::Name, "name", "Name", 200.0, false, Source::Basic),
+    c(Col::Pid, "pid", "PID", 60.0, true, Source::Basic),
+    c(Col::Status, "status", "Status", 80.0, false, Source::Basic),
+    c(Col::User, "user", "User name", 140.0, false, Source::Extras),
+    c(Col::Session, "session", "Session ID", 70.0, true, Source::Basic),
+    c(Col::Cpu, "cpu", "CPU", 50.0, true, Source::Basic),
+    c(Col::CpuTime, "cpu_time", "CPU time", 80.0, true, Source::Basic),
+    c(Col::PrivateWs, "private_ws", "Memory (private working set)", 110.0, true, Source::Basic),
+    c(Col::WorkingSet, "working_set", "Working set", 90.0, true, Source::Basic),
+    c(Col::PeakWs, "peak_ws", "Peak working set", 100.0, true, Source::Basic),
+    c(Col::Commit, "commit", "Commit size", 90.0, true, Source::Basic),
+    c(Col::PagedPool, "paged_pool", "Paged pool", 80.0, true, Source::Basic),
+    c(Col::NonpagedPool, "nonpaged_pool", "NP pool", 70.0, true, Source::Basic),
+    c(Col::PageFaults, "page_faults", "Page faults", 90.0, true, Source::Basic),
+    c(Col::BasePriority, "priority", "Base priority", 90.0, false, Source::Basic),
+    c(Col::Handles, "handles", "Handles", 65.0, true, Source::Basic),
+    c(Col::Threads, "threads", "Threads", 60.0, true, Source::Basic),
+    c(Col::IoReads, "io_reads", "I/O reads", 80.0, true, Source::Basic),
+    c(Col::IoWrites, "io_writes", "I/O writes", 80.0, true, Source::Basic),
+    c(Col::IoOther, "io_other", "I/O other", 80.0, true, Source::Basic),
+    c(Col::IoOtherBytes, "io_other_bytes", "I/O other bytes", 100.0, true, Source::Basic),
+    c(Col::DiskRead, "disk_read", "Disk read", 80.0, true, Source::Basic),
+    c(Col::DiskWrite, "disk_write", "Disk write", 80.0, true, Source::Basic),
+    c(Col::ParentPid, "ppid", "Parent PID", 70.0, true, Source::Basic),
+    c(Col::RunningFor, "running_for", "Running for", 90.0, true, Source::Basic),
+    c(Col::Platform, "platform", "Architecture", 80.0, false, Source::Extras),
+    c(Col::Elevated, "elevated", "Elevated", 65.0, false, Source::Extras),
+    c(Col::Uac, "uac", "UAC virtualization", 110.0, false, Source::Extras),
+    c(Col::Dep, "dep", "Data Execution Prevention", 90.0, false, Source::Extras),
+    c(Col::Description, "description", "Description", 220.0, false, Source::Extras),
+    c(Col::Company, "company", "Company", 160.0, false, Source::Extras),
+    c(Col::Path, "path", "Image path name", 280.0, false, Source::Basic),
+    c(Col::CommandLine, "command_line", "Command line", 360.0, false, Source::Extras),
+    c(Col::Gpu, "gpu", "GPU", 50.0, true, Source::Gpu),
+    c(Col::GpuEngine, "gpu_engine", "GPU engine", 110.0, false, Source::Gpu),
+    c(Col::GpuDedicated, "gpu_dedicated", "Dedicated GPU memory", 120.0, true, Source::Gpu),
+    c(Col::GpuShared, "gpu_shared", "Shared GPU memory", 110.0, true, Source::Gpu),
+    c(Col::Network, "network", "Network", 80.0, true, Source::Net),
+    c(Col::NetSent, "net_sent", "Network sent", 90.0, true, Source::Net),
+    c(Col::NetReceived, "net_received", "Network received", 100.0, true, Source::Net),
 ];
 
 /// Task Manager's default Details columns.
@@ -219,6 +246,13 @@ pub fn text(col: Col, p: &ProcessInfo, now: u64) -> String {
         Col::Company => x.and_then(|x| x.company.clone()).unwrap_or_default(),
         Col::Path => p.exe.as_ref().map(|e| e.display().to_string()).unwrap_or_default(),
         Col::CommandLine => x.and_then(|x| x.command_line.clone()).unwrap_or_default(),
+        Col::Gpu => p.gpu.as_ref().map(|g| format!("{:02.0}", g.util)).unwrap_or_default(),
+        Col::GpuEngine => p.gpu.as_ref().and_then(|g| g.engine.clone()).unwrap_or_default(),
+        Col::GpuDedicated => p.gpu.as_ref().map(|g| kb(g.dedicated)).unwrap_or_default(),
+        Col::GpuShared => p.gpu.as_ref().map(|g| kb(g.shared)).unwrap_or_default(),
+        Col::Network => p.net.map(|n| format::bits(n.total_per_sec() as f64 * 8.0)).unwrap_or_default(),
+        Col::NetSent => p.net.map(|n| format::bits(n.sent_per_sec as f64 * 8.0)).unwrap_or_default(),
+        Col::NetReceived => p.net.map(|n| format::bits(n.received_per_sec as f64 * 8.0)).unwrap_or_default(),
     }
 }
 
@@ -253,7 +287,24 @@ pub fn key(col: Col, p: &ProcessInfo, now: u64) -> Key {
         Col::DiskWrite => rate_key(p.disk_write_per_sec),
         Col::ParentPid => n(u64::from(p.parent_pid.unwrap_or(0))),
         Col::RunningFor => n(if p.start_time == 0 { 0 } else { now.saturating_sub(p.start_time) }),
+        Col::Gpu => Key::Num(p.gpu.as_ref().map_or(-1, |g| g.util.round() as i64)),
+        Col::GpuDedicated => n(p.gpu.as_ref().map_or(0, |g| g.dedicated / 1024)),
+        Col::GpuShared => n(p.gpu.as_ref().map_or(0, |g| g.shared / 1024)),
+        Col::Network => bits_key(p.net.map(|n| n.total_per_sec())),
+        Col::NetSent => bits_key(p.net.map(|n| n.sent_per_sec)),
+        Col::NetReceived => bits_key(p.net.map(|n| n.received_per_sec)),
         _ => Key::Text(text(col, p, now).to_lowercase()),
+    }
+}
+
+/// Bytes/s shown as bits/s; unknown sorts below zero.
+fn bits_key(bytes_per_sec: Option<u64>) -> Key {
+    match bytes_per_sec {
+        None => Key::Num(-1),
+        Some(b) => {
+            let (tier, v) = format::bits_key(b as f64 * 8.0);
+            Key::Num((i64::from(tier) << 56) | v.min((1 << 56) - 1) as i64)
+        }
     }
 }
 
@@ -303,5 +354,17 @@ mod tests {
         assert_eq!(text(Col::BasePriority, &p, 0), "Normal");
         assert_eq!(text(Col::RunningFor, &p, 161), "00:01:01");
         assert_eq!(text(Col::User, &p, 0), "");
+        assert_eq!(text(Col::Network, &p, 0), "");
+        let p = ProcessInfo {
+            net: Some(crate::model::ProcNet { sent_per_sec: 1000, received_per_sec: 500 }),
+            gpu: Some(crate::model::ProcGpu { util: 7.4, engine: Some("GPU 0 - 3D".into()), dedicated: 2 << 20, shared: 0 }),
+            ..Default::default()
+        };
+        assert_eq!(text(Col::Network, &p, 0), "12.0 Kbps");
+        assert_eq!(text(Col::NetSent, &p, 0), "8.0 Kbps");
+        assert_eq!(text(Col::Gpu, &p, 0), "07");
+        assert_eq!(text(Col::GpuEngine, &p, 0), "GPU 0 - 3D");
+        assert_eq!(text(Col::GpuDedicated, &p, 0), "2,048 K");
+        assert!(key(Col::Network, &p, 0) > key(Col::Network, &ProcessInfo::default(), 0));
     }
 }

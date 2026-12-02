@@ -2,9 +2,13 @@
 //! PDH "GPU Engine" and "GPU Adapter Memory" counters (the same source Task
 //! Manager uses), and adapter names and memory sizes from D3DKMT.
 //!
+//! The same engine instances give per-process utilization, and "GPU Process
+//! Memory" per-process memory, for the GPU columns.
+//!
 //! PDH is comparatively expensive (it walks every process's engine
-//! instances), so a `GpuCollector` only exists while the Performance page is
-//! visible.
+//! instances), so a `GpuCollector` only exists while the Performance page or
+//! a GPU column is visible, and the per-process memory counters are only in
+//! its query while a GPU column is.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ptr;
@@ -16,11 +20,12 @@ use windows_sys::Wdk::Graphics::Direct3D::{
 };
 use windows_sys::Win32::Foundation::LUID;
 use windows_sys::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW, PdhRemoveCounter,
     PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_MORE_DATA,
 };
 
 use super::Series;
+use crate::model::ProcGpu;
 use crate::shell::wide;
 
 // D3DKMT_ADAPTERTYPE bits.
@@ -68,6 +73,31 @@ pub fn parse_engine(name: &str) -> Option<EngineInstance<'_>> {
 pub fn parse_adapter(name: &str) -> Option<&str> {
     let rest = name.strip_prefix("luid_")?;
     Some(&rest[..rest.find("_phys_")?])
+}
+
+/// The PID of a per-process instance name (`pid_1234_luid_...`).
+pub fn parse_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("pid_")?;
+    rest[..rest.find('_')?].parse().ok()
+}
+
+/// Per-process utilization from the engine instances: each process's
+/// busiest engine, named "GPU <adapter index> - <engine type>".
+/// `adapter_index` maps an upper-case LUID to the adapter's number.
+pub fn aggregate_processes<'a>(
+    items: impl Iterator<Item = (&'a str, f64)>,
+    adapter_index: impl Fn(&str) -> Option<usize>,
+    out: &mut HashMap<u32, ProcGpu>,
+) {
+    for (name, value) in items {
+        let (Some(pid), Some(e)) = (parse_pid(name), parse_engine(name)) else { continue };
+        let v = value.clamp(0.0, 100.0) as f32;
+        let entry = out.entry(pid).or_default();
+        if v > entry.util {
+            entry.util = v;
+            entry.engine = adapter_index(&e.luid.to_ascii_uppercase()).map(|i| format!("GPU {i} - {}", e.engtype));
+        }
+    }
 }
 
 pub fn luid_string(l: LUID) -> String {
@@ -162,36 +192,65 @@ pub struct GpuCollector {
     engine: isize,
     dedicated: isize,
     shared: isize,
+    /// "GPU Process Memory" counters; non-zero only while per-process data
+    /// is wanted.
+    proc_dedicated: isize,
+    proc_shared: isize,
     adapters: Vec<Adapter>,
     buf: Vec<u64>,
 }
 
 impl GpuCollector {
     pub fn new() -> Self {
-        let mut c = Self { query: 0, engine: 0, dedicated: 0, shared: 0, adapters: adapters(), buf: Vec::new() };
+        let mut c = Self {
+            query: 0,
+            engine: 0,
+            dedicated: 0,
+            shared: 0,
+            proc_dedicated: 0,
+            proc_shared: 0,
+            adapters: adapters(),
+            buf: Vec::new(),
+        };
         unsafe {
             if PdhOpenQueryW(ptr::null(), 0, &mut c.query) != 0 {
                 c.query = 0;
                 return c;
             }
-            let add = |path: &str, out: &mut isize| {
-                let w = wide(path);
-                if PdhAddEnglishCounterW(c.query, w.as_ptr(), 0, out) != 0 {
-                    *out = 0;
-                }
-            };
-            let (mut e, mut d, mut s) = (0, 0, 0);
-            add(r"\GPU Engine(*)\Utilization Percentage", &mut e);
-            add(r"\GPU Adapter Memory(*)\Dedicated Usage", &mut d);
-            add(r"\GPU Adapter Memory(*)\Shared Usage", &mut s);
-            (c.engine, c.dedicated, c.shared) = (e, d, s);
+            c.engine = add_counter(c.query, r"\GPU Engine(*)\Utilization Percentage");
+            c.dedicated = add_counter(c.query, r"\GPU Adapter Memory(*)\Dedicated Usage");
+            c.shared = add_counter(c.query, r"\GPU Adapter Memory(*)\Shared Usage");
             // Utilization is a rate: it needs a first reading to diff against.
             PdhCollectQueryData(c.query);
         }
         c
     }
 
-    pub fn sample(&mut self, out: &mut Vec<GpuPerf>) {
+    /// Adds or removes the per-process memory counters.
+    fn want_processes(&mut self, on: bool) {
+        if self.query == 0 || on == (self.proc_dedicated != 0) {
+            return;
+        }
+        if on {
+            self.proc_dedicated = add_counter(self.query, r"\GPU Process Memory(*)\Dedicated Usage");
+            self.proc_shared = add_counter(self.query, r"\GPU Process Memory(*)\Shared Usage");
+        } else {
+            for c in [&mut self.proc_dedicated, &mut self.proc_shared] {
+                if *c != 0 {
+                    unsafe { PdhRemoveCounter(*c) };
+                    *c = 0;
+                }
+            }
+        }
+    }
+
+    /// Records one sample of every adapter into `out`, and, if `procs` is
+    /// given, each process's GPU use into it (cleared first).
+    pub fn sample(&mut self, out: &mut Vec<GpuPerf>, mut procs: Option<&mut HashMap<u32, ProcGpu>>) {
+        self.want_processes(procs.is_some());
+        if let Some(p) = procs.as_deref_mut() {
+            p.clear();
+        }
         if out.len() != self.adapters.len() {
             *out = self
                 .adapters
@@ -211,8 +270,27 @@ impl GpuCollector {
 
         let engines = {
             let items = self.read(self.engine);
+            if let Some(p) = procs.as_deref_mut() {
+                let adapters = &self.adapters;
+                let index = |luid: &str| adapters.iter().position(|a| a.luid.eq_ignore_ascii_case(luid));
+                aggregate_processes(items.iter().map(|(n, v)| (n.as_str(), *v)), index, p);
+            }
             aggregate_engines(items.iter().map(|(n, v)| (n.as_str(), *v)))
         };
+        if let Some(p) = procs {
+            for (counter, dedicated) in [(self.proc_dedicated, true), (self.proc_shared, false)] {
+                for (name, v) in self.read(counter) {
+                    let Some(pid) = parse_pid(&name) else { continue };
+                    let entry = p.entry(pid).or_default();
+                    let bytes = v.max(0.0) as u64;
+                    if dedicated {
+                        entry.dedicated += bytes;
+                    } else {
+                        entry.shared += bytes;
+                    }
+                }
+            }
+        }
         let mem = |items: Vec<(String, f64)>| -> HashMap<String, f64> {
             let mut m = HashMap::new();
             for (name, v) in items {
@@ -286,6 +364,16 @@ impl Drop for GpuCollector {
     }
 }
 
+/// Adds a counter to `query`; 0 if PDH doesn't know it.
+fn add_counter(query: isize, path: &str) -> isize {
+    let w = wide(path);
+    let mut counter = 0;
+    if unsafe { PdhAddEnglishCounterW(query, w.as_ptr(), 0, &mut counter) } != 0 {
+        return 0;
+    }
+    counter
+}
+
 /// # Safety
 /// `p` must be null or a NUL-terminated UTF-16 string.
 unsafe fn pwstr(p: *const u16) -> Option<String> {
@@ -331,11 +419,33 @@ mod tests {
     }
 
     #[test]
+    fn aggregates_processes() {
+        let items = [
+            ("pid_1_luid_0x0_0xA_phys_0_eng_0_engtype_3D", 30.0),
+            ("pid_1_luid_0x0_0xA_phys_0_eng_1_engtype_Copy", 50.0),
+            ("pid_2_luid_0x0_0xb_phys_0_eng_0_engtype_3D", 5.0),
+            ("pid_3_luid_0x0_0xA_phys_0_eng_0_engtype_3D", 0.0),
+        ];
+        let index = |l: &str| ["0X0_0XA", "0X0_0XB"].iter().position(|x| *x == l);
+        let mut out = HashMap::new();
+        aggregate_processes(items.into_iter(), index, &mut out);
+        assert_eq!(out[&1].util, 50.0);
+        assert_eq!(out[&1].engine.as_deref(), Some("GPU 0 - Copy"));
+        assert_eq!(out[&2].engine.as_deref(), Some("GPU 1 - 3D"));
+        assert_eq!(out[&3], ProcGpu::default());
+        assert_eq!(parse_pid("pid_77_luid_0x0_0xA_phys_0"), Some(77));
+        assert_eq!(parse_pid("luid_0x0"), None);
+    }
+
+    #[test]
     fn collector_runs() {
         let mut c = GpuCollector::new();
         let mut out = Vec::new();
-        c.sample(&mut out);
-        c.sample(&mut out);
+        let mut procs = HashMap::new();
+        c.sample(&mut out, Some(&mut procs));
+        c.sample(&mut out, Some(&mut procs));
+        eprintln!("processes using a GPU: {}", procs.values().filter(|p| p.util > 0.0 || p.dedicated > 0).count());
+        c.sample(&mut out, None);
         // CI runners may have no GPU at all; just make sure nothing breaks.
         for g in &out {
             assert!(!g.name.is_empty());

@@ -6,20 +6,20 @@
 //! every sample, even while the page is hidden, so the graphs are already
 //! full when it opens (a handful of cheap syscalls per sample). GPU counters
 //! go through PDH, which is far heavier, so they run only while the page is
-//! visible.
+//! visible (or a per-process GPU column is).
 
 pub mod disks;
 pub mod gpu;
 pub mod info;
 pub mod network;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use windows_sys::Win32::System::Power::{CallNtPowerInformation, ProcessorInformation};
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
-use crate::model::{ProcessInfo, SystemTotals};
+use crate::model::{ProcGpu, ProcessInfo, SystemTotals};
 
 /// Samples kept per series (60 s at the default 1 s interval).
 pub const HISTORY: usize = 60;
@@ -109,8 +109,15 @@ impl PerfCollector {
     }
 
     /// Records one sample. `processes` may be empty when process data wasn't
-    /// sampled; `visible` is whether the Performance page is shown.
-    pub fn update(&mut self, sys: &SystemTotals, processes: &[ProcessInfo], visible: bool) -> PerfData {
+    /// sampled; `visible` is whether the Performance page is shown. With
+    /// `proc_gpu`, each process's GPU use is written into it.
+    pub fn update(
+        &mut self,
+        sys: &SystemTotals,
+        processes: &[ProcessInfo],
+        visible: bool,
+        proc_gpu: Option<&mut HashMap<u32, ProcGpu>>,
+    ) -> PerfData {
         self.samples += 1;
         let rediscover = self.samples % REDISCOVER_EVERY == 1;
 
@@ -146,10 +153,14 @@ impl PerfCollector {
         self.disks.sample(&mut self.data.disks, rediscover);
         self.nets.sample(&mut self.data.nets, rediscover);
 
-        if visible {
+        if visible || proc_gpu.is_some() {
             self.gpu
                 .get_or_insert_with(gpu::GpuCollector::new)
-                .sample(&mut self.data.gpus);
+                .sample(&mut self.data.gpus, proc_gpu);
+            if !visible {
+                // Only the per-process numbers were wanted.
+                self.data.gpus.clear();
+            }
         } else if self.gpu.take().is_some() {
             // Its history stops; drop it so the page doesn't show stale data.
             self.data.gpus.clear();

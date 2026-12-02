@@ -12,7 +12,7 @@ use egui_extras::{Column, TableBuilder, TableRow};
 
 use crate::actions::{self, Priority, ProcTarget, Request};
 use crate::format;
-use crate::model::Snapshot;
+use crate::model::{NetTrace, Snapshot};
 use crate::pages::Nav;
 use crate::sampler::Refresher;
 use crate::toasts::Notifier;
@@ -22,7 +22,7 @@ use crate::view::{self, Metrics, ProcKey, Row, RowId, RowKind, Sort, SortColumn,
 const INTERVALS_MS: [u64; 5] = [250, 500, 1000, 2000, 5000];
 const INDENT: f32 = 16.0;
 
-const COLUMNS: [(SortColumn, &str); 10] = [
+const COLUMNS: [(SortColumn, &str); 12] = [
     (SortColumn::Name, "Name"),
     (SortColumn::Pid, "PID"),
     (SortColumn::ParentPid, "PPID"),
@@ -31,6 +31,8 @@ const COLUMNS: [(SortColumn, &str); 10] = [
     (SortColumn::Private, "Private"),
     (SortColumn::DiskRead, "Disk read"),
     (SortColumn::DiskWrite, "Disk write"),
+    (SortColumn::Gpu, "GPU %"),
+    (SortColumn::Network, "Network"),
     (SortColumn::Started, "Running for"),
     (SortColumn::Path, "Path"),
 ];
@@ -44,6 +46,8 @@ enum UiAction {
     Reveal(RowId),
     Run(Request),
     Nav(Nav),
+    /// Restart as administrator (for the Network column).
+    Elevate,
 }
 
 pub struct ProcessesPage {
@@ -58,6 +62,10 @@ pub struct ProcessesPage {
     scroll_to_selected: bool,
     treemap: Treemap,
     pub show_treemap: bool,
+    /// Optional columns; their data is only collected while shown.
+    pub show_gpu: bool,
+    pub show_network: bool,
+    elevated: bool,
     /// "Go to details / service(s)", for the shell to follow.
     pub nav: Option<Nav>,
     notifier: Notifier,
@@ -66,7 +74,13 @@ pub struct ProcessesPage {
 }
 
 impl ProcessesPage {
-    pub fn new(notifier: Notifier, refresher: Refresher, show_treemap: bool) -> Self {
+    pub fn new(
+        notifier: Notifier,
+        refresher: Refresher,
+        show_treemap: bool,
+        (show_gpu, show_network): (bool, bool),
+        elevated: bool,
+    ) -> Self {
         Self {
             ctx: notifier.ctx().clone(),
             snapshot: Arc::default(),
@@ -78,6 +92,9 @@ impl ProcessesPage {
             scroll_to_selected: false,
             treemap: Treemap::default(),
             show_treemap,
+            show_gpu,
+            show_network,
+            elevated,
             nav: None,
             notifier,
             refresher,
@@ -122,6 +139,7 @@ impl ProcessesPage {
             }
             UiAction::Run(request) => self.run(request),
             UiAction::Nav(nav) => self.nav = Some(nav),
+            UiAction::Elevate => crate::app::relaunch_elevated(&self.notifier, crate::pages::Page::Processes),
         }
         // Show the result now rather than on the next snapshot.
         self.ctx.request_repaint();
@@ -299,42 +317,99 @@ impl ProcessesPage {
         });
     }
 
-    fn process_table(&self, ui: &mut egui::Ui, scroll_to: Option<usize>) -> Option<UiAction> {
+    /// The columns shown, in order.
+    fn columns(&self) -> Vec<(SortColumn, &'static str)> {
+        COLUMNS
+            .into_iter()
+            .filter(|(c, _)| match c {
+                SortColumn::Gpu => self.show_gpu,
+                SortColumn::Network => self.show_network,
+                _ => true,
+            })
+            .collect()
+    }
+
+    /// Right-click menu of the table header: the optional columns.
+    fn column_menu(&mut self, ui: &mut egui::Ui) {
+        let mut changed = ui.checkbox(&mut self.show_gpu, "GPU").changed();
+        changed |= ui
+            .checkbox(&mut self.show_network, "Network")
+            .on_hover_text("Per-process network traffic (needs administrator rights)")
+            .changed();
+        if changed {
+            let sort = self.state.sort.column;
+            if (sort == SortColumn::Gpu && !self.show_gpu) || (sort == SortColumn::Network && !self.show_network) {
+                self.state.sort = Sort { column: SortColumn::Cpu, descending: true };
+            }
+            self.view_dirty = true;
+        }
+    }
+
+    /// Header of the Network column, with why it's empty if it is.
+    fn network_header(&self, ui: &mut egui::Ui, label: String, action: &mut Option<UiAction>) -> egui::Response {
+        let button = ui.add(egui::Button::new(egui::RichText::new(label).strong()).frame(false));
+        if !self.elevated {
+            if ui
+                .small_button("Admin required")
+                .on_hover_text("Per-process network traffic needs administrator rights. Click to restart as administrator.")
+                .clicked()
+            {
+                *action = Some(UiAction::Elevate);
+            }
+        } else if let NetTrace::Failed(code) = self.snapshot.net_trace {
+            ui.label("⚠").on_hover_text(format!("The network trace could not start (error {code})."));
+        }
+        button
+    }
+
+    fn process_table(&mut self, ui: &mut egui::Ui, scroll_to: Option<usize>) -> Option<UiAction> {
         let row_height = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
         let mut action = None;
         let sort = self.state.sort;
+        let columns = self.columns();
 
         let mut builder = TableBuilder::new(ui);
         if let Some(row) = scroll_to {
             builder = builder.scroll_to_row(row, Some(egui::Align::Center));
         }
-        builder
+        builder = builder
+            .id_salt(("process_table", self.show_gpu, self.show_network))
             .striped(true)
             .resizable(true)
             .sense(egui::Sense::click())
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::initial(260.0).at_least(80.0).clip(true))
-            .column(Column::initial(60.0).at_least(40.0))
-            .column(Column::initial(60.0).at_least(40.0))
-            .column(Column::initial(60.0).at_least(40.0))
-            .columns(Column::initial(90.0).at_least(50.0), 4)
-            .column(Column::initial(90.0).at_least(50.0))
-            .column(Column::remainder().at_least(80.0).clip(true))
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+        for &(column, _) in &columns {
+            builder = builder.column(match column {
+                SortColumn::Name => Column::initial(260.0).at_least(80.0).clip(true),
+                SortColumn::Pid | SortColumn::ParentPid | SortColumn::Cpu | SortColumn::Gpu => {
+                    Column::initial(60.0).at_least(40.0)
+                }
+                SortColumn::Network => Column::initial(110.0).at_least(50.0).clip(true),
+                SortColumn::Path => Column::remainder().at_least(80.0).clip(true),
+                _ => Column::initial(90.0).at_least(50.0),
+            });
+        }
+        builder
             .header(row_height + 2.0, |mut header| {
-                for (column, label) in COLUMNS {
+                for &(column, label) in &columns {
                     header.col(|ui| {
                         let arrow = match (sort.column == column, sort.descending) {
                             (true, true) => " ⏷",
                             (true, false) => " ⏶",
                             _ => "",
                         };
-                        let button = egui::Button::new(
-                            egui::RichText::new(format!("{label}{arrow}")).strong(),
-                        )
-                        .frame(false);
-                        if ui.add(button).clicked() {
+                        let label = format!("{label}{arrow}");
+                        let button = if column == SortColumn::Network {
+                            self.network_header(ui, label, &mut action)
+                        } else {
+                            ui.add(egui::Button::new(egui::RichText::new(label).strong()).frame(false))
+                        };
+                        if button.clicked() {
                             action = Some(UiAction::Sort(column));
                         }
+                        button
+                            .on_hover_text("Right-click to add or remove the GPU and Network columns")
+                            .context_menu(|ui| self.column_menu(ui));
                     });
                 }
             })
@@ -423,6 +498,20 @@ impl ProcessesPage {
         table_row.col(|ui| right(ui, format::mem(m.private_bytes)));
         table_row.col(|ui| right(ui, format::rate(m.disk_read_per_sec)));
         table_row.col(|ui| right(ui, format::rate(m.disk_write_per_sec)));
+        if self.show_gpu {
+            table_row.col(|ui| {
+                if let Some(g) = m.gpu_percent {
+                    right(ui, format::cpu(g));
+                }
+            });
+        }
+        if self.show_network {
+            table_row.col(|ui| {
+                if let Some(n) = m.net_per_sec {
+                    right(ui, format::bits(n as f64 * 8.0));
+                }
+            });
+        }
         table_row.col(|ui| {
             if m.start_time != 0 {
                 right(

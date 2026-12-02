@@ -72,6 +72,43 @@ pub struct ProcExtras {
     pub dep: Option<bool>,
 }
 
+/// A process's GPU use, from the PDH "GPU Engine" and "GPU Process Memory"
+/// counters. Only collected while a GPU column is visible.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProcGpu {
+    /// Its busiest engine's utilization, 0..=100 (Task Manager's "GPU").
+    pub util: f32,
+    /// That engine, e.g. "GPU 0 - 3D"; `None` while idle.
+    pub engine: Option<String>,
+    /// Bytes of dedicated and shared GPU memory, summed over adapters.
+    pub dedicated: u64,
+    pub shared: u64,
+}
+
+/// A process's network traffic, from the ETW trace (`source::net_trace`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcNet {
+    pub sent_per_sec: u64,
+    pub received_per_sec: u64,
+}
+
+impl ProcNet {
+    pub fn total_per_sec(self) -> u64 {
+        self.sent_per_sec + self.received_per_sec
+    }
+}
+
+/// State of the per-process network trace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetTrace {
+    /// Not wanted (no network column shown, or not elevated).
+    #[default]
+    Off,
+    Running,
+    /// Starting the trace session failed with this Win32 error.
+    Failed(u32),
+}
+
 /// Task Manager's grouping on the Processes page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ProcKind {
@@ -117,6 +154,10 @@ pub struct ProcessInfo {
     pub service_label: Option<String>,
     /// Names of the services this process runs (empty if none / unknown).
     pub services: Vec<String>,
+    /// `None` unless a GPU column is visible.
+    pub gpu: Option<ProcGpu>,
+    /// `None` unless the network trace is running.
+    pub net: Option<ProcNet>,
 }
 
 impl ProcessInfo {
@@ -162,4 +203,5 @@ pub struct Snapshot {
     pub perf: Arc<crate::perf::PerfData>,
     /// All services, refreshed while a page that shows them is visible.
     pub services: Arc<Vec<crate::services::ServiceEntry>>,
+    pub net_trace: NetTrace,
 }

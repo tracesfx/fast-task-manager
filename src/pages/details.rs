@@ -13,8 +13,8 @@ use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 
 use crate::actions::{self, Priority, ProcTarget, Request};
-use crate::columns::{self, Col};
-use crate::model::{ProcessInfo, Snapshot};
+use crate::columns::{self, Col, Source};
+use crate::model::{NetTrace, ProcessInfo, Snapshot};
 use crate::pages::{run_action, Nav};
 use crate::sampler::Refresher;
 use crate::toasts::Notifier;
@@ -46,10 +46,11 @@ pub struct DetailsPage {
     scroll_to_selected: bool,
     affinity: Option<AffinityDialog>,
     pub nav: Option<Nav>,
+    elevated: bool,
 }
 
 impl DetailsPage {
-    pub fn new(notifier: Notifier, refresher: Refresher, columns: Vec<Col>) -> Self {
+    pub fn new(notifier: Notifier, refresher: Refresher, columns: Vec<Col>, elevated: bool) -> Self {
         Self {
             notifier,
             refresher,
@@ -67,12 +68,13 @@ impl DetailsPage {
             scroll_to_selected: false,
             affinity: None,
             nav: None,
+            elevated,
         }
     }
 
-    /// Whether a visible column needs `ProcExtras`.
-    pub fn wants_extras(&self) -> bool {
-        self.columns.iter().any(|&c| columns::def(c).extras)
+    /// Whether a visible column needs data from `source`.
+    pub fn wants(&self, source: Source) -> bool {
+        self.columns.iter().any(|&c| columns::def(c).source == source)
     }
 
     /// Selects the (newest) process with `pid` and scrolls to it.
@@ -250,6 +252,19 @@ impl DetailsPage {
                         let b = ui.add(egui::Button::new(egui::RichText::new(format!("{}{arrow}", d.label)).strong()).frame(false));
                         if b.clicked() {
                             sort_click = Some(c);
+                        }
+                        if d.source == Source::Net {
+                            if !self.elevated {
+                                if ui
+                                    .small_button("Admin required")
+                                    .on_hover_text("Per-process network traffic needs administrator rights. Click to restart as administrator.")
+                                    .clicked()
+                                {
+                                    crate::app::relaunch_elevated(&self.notifier, crate::pages::Page::Details);
+                                }
+                            } else if let NetTrace::Failed(code) = self.snapshot.net_trace {
+                                ui.label("⚠").on_hover_text(format!("The network trace could not start (error {code})."));
+                            }
                         }
                         b.context_menu(|ui| self.column_menu(ui));
                     });

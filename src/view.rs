@@ -59,6 +59,8 @@ pub enum SortColumn {
     Private,
     DiskRead,
     DiskWrite,
+    Gpu,
+    Network,
     Started,
     Path,
 }
@@ -68,7 +70,7 @@ impl SortColumn {
     pub fn default_descending(self) -> bool {
         matches!(
             self,
-            Self::Cpu | Self::WorkingSet | Self::Private | Self::DiskRead | Self::DiskWrite
+            Self::Cpu | Self::WorkingSet | Self::Private | Self::DiskRead | Self::DiskWrite | Self::Gpu | Self::Network
         )
     }
 
@@ -87,6 +89,11 @@ impl SortColumn {
             }
             Self::DiskWrite => format::rate_key(a.disk_write_per_sec)
                 .cmp(&format::rate_key(b.disk_write_per_sec)),
+            Self::Gpu => a.gpu_percent.map(format::cpu_key).cmp(&b.gpu_percent.map(format::cpu_key)),
+            Self::Network => {
+                let k = |m: &Metrics| m.net_per_sec.map(|b| format::bits_key(b as f64 * 8.0));
+                k(a).cmp(&k(b))
+            }
             // The column shows "running for", so a later start sorts lower.
             Self::Started => b.start_time.cmp(&a.start_time),
             Self::Path => a.exe.cmp(&b.exe),
@@ -122,6 +129,10 @@ pub struct Metrics<'a> {
     pub private_bytes: u64,
     pub disk_read_per_sec: u64,
     pub disk_write_per_sec: u64,
+    /// `None` while not collected.
+    pub gpu_percent: Option<f32>,
+    /// Bytes per second sent + received; `None` while not collected.
+    pub net_per_sec: Option<u64>,
     pub start_time: u64,
 }
 
@@ -137,6 +148,8 @@ impl<'a> Metrics<'a> {
             private_bytes: p.private_bytes,
             disk_read_per_sec: p.disk_read_per_sec,
             disk_write_per_sec: p.disk_write_per_sec,
+            gpu_percent: p.gpu.as_ref().map(|g| g.util),
+            net_per_sec: p.net.map(|n| n.total_per_sec()),
             start_time: p.start_time,
         }
     }
@@ -153,6 +166,8 @@ pub struct Group {
     private_bytes: u64,
     disk_read_per_sec: u64,
     disk_write_per_sec: u64,
+    gpu_percent: Option<f32>,
+    net_per_sec: Option<u64>,
     /// Earliest known start time of any member (0 = unknown).
     start_time: u64,
     /// Apps if any member has a window, else Windows if all members are.
@@ -170,6 +185,8 @@ impl Group {
             private_bytes: 0,
             disk_read_per_sec: 0,
             disk_write_per_sec: 0,
+            gpu_percent: None,
+            net_per_sec: None,
             start_time: 0,
             kind: ProcKind::Windows,
         }
@@ -184,6 +201,12 @@ impl Group {
         self.private_bytes += p.private_bytes;
         self.disk_read_per_sec += p.disk_read_per_sec;
         self.disk_write_per_sec += p.disk_write_per_sec;
+        if let Some(g) = &p.gpu {
+            *self.gpu_percent.get_or_insert(0.0) += g.util;
+        }
+        if let Some(n) = p.net {
+            *self.net_per_sec.get_or_insert(0) += n.total_per_sec();
+        }
         if p.start_time != 0 && (self.start_time == 0 || p.start_time < self.start_time) {
             self.start_time = p.start_time;
         }
@@ -202,6 +225,8 @@ impl Group {
             private_bytes: self.private_bytes,
             disk_read_per_sec: self.disk_read_per_sec,
             disk_write_per_sec: self.disk_write_per_sec,
+            gpu_percent: self.gpu_percent.map(|g| g.min(100.0)),
+            net_per_sec: self.net_per_sec,
             start_time: self.start_time,
         }
     }

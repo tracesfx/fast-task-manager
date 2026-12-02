@@ -31,6 +31,10 @@ fn main() -> eframe::Result {
     // A/B switch: sample with the sysinfo crate instead of the native backend.
     let use_sysinfo = std::env::args().any(|a| a == "--sysinfo");
     let elevated = shell::is_elevated();
+    if elevated {
+        // A network trace session left running by a crashed instance.
+        source::net_trace::stop_stale();
+    }
     let title = if elevated {
         "Fast Task Manager (Administrator)"
     } else {

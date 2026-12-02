@@ -27,6 +27,7 @@ jobs:
 
       # Prints how long a raw MFT read of the runner's C: drive takes, the
       # per-sample cost of the native and sysinfo process backends, and what
-      # the Performance page's hardware probes find on the runner.
+      # the Performance page's hardware probes find on the runner, and what the
+      # per-process network trace sees of its own loopback traffic (runner is elevated).
       - name: Timing and hardware probes
-        run: cargo test --locked -- --nocapture mft_scan_finds_fresh_files sample_cost_vs_sysinfo finds_the_system_disk lists_adapters_and_measures collector_runs gathers_on_this_machine
+        run: cargo test --locked -- --nocapture mft_scan_finds_fresh_files sample_cost_vs_sysinfo finds_the_system_disk lists_adapters_and_measures collector_runs gathers_on_this_machine traces_own_traffic_when_elevated

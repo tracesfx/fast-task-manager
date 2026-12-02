@@ -15,6 +15,9 @@ pub struct Settings {
     pub always_on_top: bool,
     pub interval_ms: u64,
     pub show_treemap: bool,
+    /// Optional GPU / Network columns on the Processes page.
+    pub process_gpu: bool,
+    pub process_network: bool,
     pub window_width: f32,
     pub window_height: f32,
     /// Comma-separated column ids of the Details page.
@@ -28,6 +31,8 @@ impl Default for Settings {
             always_on_top: false,
             interval_ms: 1000,
             show_treemap: true,
+            process_gpu: false,
+            process_network: false,
             window_width: 1200.0,
             window_height: 720.0,
             details_columns: crate::columns::to_ids(crate::columns::DEFAULT),
@@ -65,6 +70,8 @@ impl Settings {
                 }
                 "always_on_top" => s.always_on_top = value == "1",
                 "show_treemap" => s.show_treemap = value == "1",
+                "process_gpu" => s.process_gpu = value == "1",
+                "process_network" => s.process_network = value == "1",
                 "interval_ms" => {
                     if let Ok(ms) = value.parse::<u64>() {
                         s.interval_ms = ms.clamp(100, 60_000);
@@ -90,11 +97,13 @@ impl Settings {
     fn to_text(&self) -> String {
         let flag = |b: bool| if b { "1" } else { "0" };
         format!(
-            "default_page={}\nalways_on_top={}\ninterval_ms={}\nshow_treemap={}\nwindow_width={:.0}\nwindow_height={:.0}\ndetails_columns={}\n",
+            "default_page={}\nalways_on_top={}\ninterval_ms={}\nshow_treemap={}\nprocess_gpu={}\nprocess_network={}\nwindow_width={:.0}\nwindow_height={:.0}\ndetails_columns={}\n",
             self.default_page.id(),
             flag(self.always_on_top),
             self.interval_ms,
             flag(self.show_treemap),
+            flag(self.process_gpu),
+            flag(self.process_network),
             self.window_width,
             self.window_height,
             self.details_columns,
@@ -118,6 +127,8 @@ mod tests {
             always_on_top: true,
             interval_ms: 2000,
             show_treemap: false,
+            process_gpu: true,
+            process_network: true,
             window_width: 1500.0,
             window_height: 900.0,
             details_columns: "name,pid,cpu".into(),

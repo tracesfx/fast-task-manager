@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use eframe::egui;
 
-use crate::columns;
+use crate::columns::{self, Source};
 use crate::model::Snapshot;
 use crate::pages::details::DetailsPage;
 use crate::pages::disk::DiskPage;
@@ -57,7 +57,15 @@ impl TaskManagerApp {
         let ctx = cc.egui_ctx.clone();
         let toasts = Toasts::new(&ctx);
         let details_columns = columns::from_ids(&settings.details_columns);
-        let demand = demand_for(page, details_columns.iter().any(|&c| columns::def(c).extras));
+        let shows = |s: Source| details_columns.iter().any(|&c| columns::def(c).source == s);
+        let columns_shown = ColumnsShown {
+            details_extras: shows(Source::Extras),
+            details_gpu: shows(Source::Gpu),
+            details_net: shows(Source::Net),
+            process_gpu: settings.process_gpu,
+            process_net: settings.process_network,
+        };
+        let demand = demand_for(page, columns_shown, elevated);
         let repaint_ctx = ctx.clone();
         let source: Box<dyn ProcessSource> = if use_sysinfo {
             Box::new(SysinfoSource::new())
@@ -70,10 +78,16 @@ impl TaskManagerApp {
             demand,
             move || repaint_ctx.request_repaint(),
         );
-        let processes = ProcessesPage::new(toasts.notifier(), sampler.refresher(), settings.show_treemap);
+        let processes = ProcessesPage::new(
+            toasts.notifier(),
+            sampler.refresher(),
+            settings.show_treemap,
+            (settings.process_gpu, settings.process_network),
+            elevated,
+        );
         let mut disk = DiskPage::new(toasts.notifier(), elevated);
         let mut performance = PerformancePage::new();
-        let details = DetailsPage::new(toasts.notifier(), sampler.refresher(), details_columns);
+        let details = DetailsPage::new(toasts.notifier(), sampler.refresher(), details_columns, elevated);
         let mut services = ServicesPage::new(toasts.notifier(), sampler.refresher());
         match page {
             Page::Disk => disk.on_show(),
@@ -117,7 +131,14 @@ impl TaskManagerApp {
 
     /// Sends the sampler what the visible page needs, if that changed.
     fn update_demand(&mut self) {
-        let demand = demand_for(self.page, self.details.wants_extras());
+        let shown = ColumnsShown {
+            details_extras: self.details.wants(Source::Extras),
+            details_gpu: self.details.wants(Source::Gpu),
+            details_net: self.details.wants(Source::Net),
+            process_gpu: self.processes.show_gpu,
+            process_net: self.processes.show_network,
+        };
+        let demand = demand_for(self.page, shown, self.elevated);
         if demand != self.demand {
             self.demand = demand;
             self.sampler.set_demand(demand);
@@ -280,6 +301,14 @@ impl eframe::App for TaskManagerApp {
                         .set_interval(Duration::from_millis(self.settings.interval_ms));
                     self.settings.save();
                 }
+                if (self.processes.show_gpu, self.processes.show_network)
+                    != (self.settings.process_gpu, self.settings.process_network)
+                {
+                    self.settings.process_gpu = self.processes.show_gpu;
+                    self.settings.process_network = self.processes.show_network;
+                    self.settings.save();
+                    self.update_demand();
+                }
                 if self.processes.show_treemap != self.settings.show_treemap {
                     self.settings.show_treemap = self.processes.show_treemap;
                     self.settings.save();
@@ -327,11 +356,30 @@ impl Drop for TaskManagerApp {
     }
 }
 
-fn demand_for(page: Page, details_extras: bool) -> Demand {
+/// Which on-demand columns are switched on, per page.
+#[derive(Clone, Copy)]
+struct ColumnsShown {
+    details_extras: bool,
+    details_gpu: bool,
+    details_net: bool,
+    process_gpu: bool,
+    process_net: bool,
+}
+
+fn demand_for(page: Page, shown: ColumnsShown, elevated: bool) -> Demand {
+    let (gpu, net) = match page {
+        Page::Processes => (shown.process_gpu, shown.process_net),
+        Page::Details => (shown.details_gpu, shown.details_net),
+        _ => (false, false),
+    };
     Demand {
         // The Performance page uses the process list for compressed memory.
         processes: matches!(page, Page::Processes | Page::Performance | Page::Details),
-        extras: page == Page::Details && details_extras,
+        extras: page == Page::Details && shown.details_extras,
+        gpu,
+        // Starting a trace session needs admin; without it the column
+        // header offers a restart instead.
+        net: net && elevated,
         performance: page == Page::Performance,
         // Service Host names, "Go to service(s)", and the Services page.
         services: matches!(page, Page::Processes | Page::Details | Page::Services),

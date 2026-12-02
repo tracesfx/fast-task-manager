@@ -96,6 +96,17 @@ pub fn bits(bps: f64) -> String {
     }
 }
 
+/// Sort key matching `bits`: (unit tier, tenths of that unit).
+pub fn bits_key(bps: f64) -> (u8, u64) {
+    if bps >= 1e9 {
+        (2, (bps / 1e8).round() as u64)
+    } else if bps >= 1e6 {
+        (1, (bps / 1e5).round() as u64)
+    } else {
+        (0, (bps / 1e2).round() as u64)
+    }
+}
+
 /// A transfer rate in bytes per second, always with a unit: `0 KB/s`.
 pub fn byte_rate(bps: f64) -> String {
     if bps >= MIB * 1024.0 {
@@ -128,6 +139,8 @@ mod tests {
         assert_eq!(bits(8_400.0), "8.4 Kbps");
         assert_eq!(bits(12_300_000.0), "12.3 Mbps");
         assert_eq!(bits(2.5e9), "2.5 Gbps");
+        assert!(bits_key(1.1e6) > bits_key(999_000.0));
+        assert_eq!(bits_key(8_400.0), bits_key(8_420.0));
         assert_eq!(byte_rate(0.0), "0 KB/s");
         assert_eq!(byte_rate(3.0 * MIB), "3.0 MB/s");
         assert_eq!(uptime(90_061), "1:01:01:01");
