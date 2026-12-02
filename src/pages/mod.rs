@@ -2,11 +2,14 @@
 //! what background data it needs while visible (`Demand`), so hidden pages
 //! cost nothing.
 
+pub mod app_history;
 pub mod details;
 pub mod disk;
 pub mod performance;
 pub mod processes;
 pub mod services;
+pub mod startup;
+pub mod users;
 
 use crate::actions::{self, Request};
 use crate::sampler::Refresher;
@@ -39,18 +42,33 @@ pub fn run_action(request: Request, notifier: &Notifier, refresher: &Refresher) 
 pub enum Page {
     Processes,
     Performance,
+    AppHistory,
+    Startup,
+    Users,
     Details,
     Services,
     Disk,
 }
 
 impl Page {
-    pub const ALL: [Page; 5] = [Page::Processes, Page::Performance, Page::Details, Page::Services, Page::Disk];
+    pub const ALL: [Page; 8] = [
+        Page::Processes,
+        Page::Performance,
+        Page::AppHistory,
+        Page::Startup,
+        Page::Users,
+        Page::Details,
+        Page::Services,
+        Page::Disk,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Processes => "Processes",
             Self::Performance => "Performance",
+            Self::AppHistory => "App history",
+            Self::Startup => "Startup apps",
+            Self::Users => "Users",
             Self::Details => "Details",
             Self::Services => "Services",
             Self::Disk => "Disk usage",
@@ -62,6 +80,9 @@ impl Page {
         match self {
             Self::Processes => "processes",
             Self::Performance => "performance",
+            Self::AppHistory => "app_history",
+            Self::Startup => "startup",
+            Self::Users => "users",
             Self::Details => "details",
             Self::Services => "services",
             Self::Disk => "disk",

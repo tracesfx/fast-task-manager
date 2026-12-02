@@ -481,6 +481,8 @@ impl ProcessesPage {
             ui.label(text);
             if single.is_some_and(|p| p.counters.suspended) {
                 ui.weak("Suspended");
+            } else if single.is_some_and(|p| p.efficiency) {
+                ui.weak("🍃").on_hover_text("Efficiency mode");
             }
         });
         table_row.col(|ui| {
@@ -584,6 +586,17 @@ impl ProcessesPage {
                 let tree = subtree.iter().map(|&j| ProcTarget::of(&procs[j])).collect();
                 run(ui, Request::End(tree));
             }
+        }
+
+        // On if every process of the row is in Efficiency mode.
+        let efficient = match row.kind {
+            RowKind::Group(g) => self.view.groups[g].members.iter().all(|&i| procs[i].efficiency),
+            RowKind::Process(i) => procs[i].efficiency,
+            RowKind::Section(..) => false,
+        };
+        let label = format!("{} {}", if efficient { "✔" } else { "🍃" }, actions::efficiency_label());
+        if !targets.is_empty() && ui.button(label).clicked() {
+            run(ui, Request::Efficiency(targets.clone(), !efficient));
         }
 
         ui.menu_button("Set priority", |ui| {

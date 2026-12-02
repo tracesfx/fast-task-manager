@@ -152,6 +152,33 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
 - `src/shell.rs` — elevation check/relaunch (`runas`), Run new task, `SHFileOperationW`
   delete, folder picker. Call from worker threads (they can block on UAC/dialogs).
 - `src/settings.rs` — `%APPDATA%\FastTaskManager\settings.ini`, hand-parsed `key=value`.
+- `src/registry.rs` — 64-bit-view registry helpers (list values, DWORD/string, write binary,
+  Windows build number).
+- `src/startup.rs` + `src/pages/startup.rs` — Startup apps: HKCU/HKLM `Run` (+ HKLM
+  WOW6432Node → `Run32`) and both Startup folders; enabled state from
+  `Explorer\StartupApproved\{Run,Run32,StartupFolder}` (odd first byte = disabled;
+  writes 02… or 03 + FILETIME like Task Manager); .lnk targets from LinkInfo; publisher
+  and friendlier name from the version resource; Last BIOS time = `FwPOSTTime`. Listed on
+  a thread on show and after a toggle, freed on hide. HKLM entries need admin. Startup
+  impact shows "Not measured".
+- `src/users.rs` + `src/pages/users.rs` — Users: `WTSEnumerateSessionsW` sessions with a
+  user name, listed by the sampler every 5th sample while `Demand::users`; the page sums
+  each session's CPU / private working set / disk / network from the snapshot by
+  `session_id`, expands to its processes; disconnect, sign off (confirmed), send message
+  (`WTSSendMessageW`, doesn't wait), all on threads.
+- `src/app_history.rs` + `src/pages/app_history.rs` — App history (own tracking): the
+  sampler feeds every process sample in (per-PID baseline independent of the rate
+  deltas; a first-seen process counts in full only if it started after the previous
+  observation), plus traced network bytes. Keyed like the Apps view (lowercase exe path
+  or `name:`). Saved to `%APPDATA%\FastTaskManager\app_history.tsv` at most every 5 min and
+  when the sampler stops; published as `Snapshot::app_history` only while
+  `Demand::app_history`. Delete usage history → `SamplerHandle::clear_app_history`.
+  Processes that live entirely while no page samples processes are missed.
+- Efficiency mode: `Request::Efficiency` sets EcoQoS (`ProcessPowerThrottling`
+  execution speed) + Idle priority, or system-managed QoS + Normal. The sampler reads
+  `ProcessInfo::efficiency` (`source::eco_qos`) only for processes at Idle base priority.
+  Shown in Status (Details), a 🍃 after the name (Processes), context menu toggles on both;
+  the label notes that Windows 10 only gets the priority part.
 - `src/toasts.rs` — toast list + cloneable `Notifier` any thread can post through.
 - `src/squarify.rs` — the squarified layout both treemaps share.
 - `src/format.rs` — display formatting **and** the matching quantized sort keys.
@@ -221,5 +248,8 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
   sample); the Processes page keeps its own fixed columns rather than the registry.
   Efficiency mode is Phase 6. Service details are loaded once per run (a new service
   shows without a description until restart).
-- Next planned step: Phase 6, Startup apps / Users / App history / Efficiency mode
-  (see `PLAN.md`).
+- Phase 6 pages (Startup apps, Users, App history) and Efficiency mode are covered by
+  unit tests and real-data probes, but their UI hasn't been checked by eye yet. App
+  history counts only while the app runs; running the app for measurements also
+  rewrites `app_history.tsv`.
+- Next planned step: Phase 7, measurement and tuning (see `PLAN.md`).

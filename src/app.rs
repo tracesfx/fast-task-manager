@@ -12,11 +12,14 @@ use eframe::egui;
 
 use crate::columns::{self, Source};
 use crate::model::Snapshot;
+use crate::pages::app_history::AppHistoryPage;
 use crate::pages::details::DetailsPage;
 use crate::pages::disk::DiskPage;
 use crate::pages::performance::PerformancePage;
 use crate::pages::processes::ProcessesPage;
 use crate::pages::services::ServicesPage;
+use crate::pages::startup::StartupPage;
+use crate::pages::users::UsersPage;
 use crate::pages::{Nav, Page};
 use crate::sampler::{Demand, SamplerHandle};
 use crate::settings::Settings;
@@ -42,6 +45,9 @@ pub struct TaskManagerApp {
     details: DetailsPage,
     services: ServicesPage,
     disk: DiskPage,
+    app_history: AppHistoryPage,
+    startup: StartupPage,
+    users: UsersPage,
     toasts: Toasts,
     run_dialog: Option<RunDialog>,
 }
@@ -89,11 +95,14 @@ impl TaskManagerApp {
         let mut performance = PerformancePage::new();
         let details = DetailsPage::new(toasts.notifier(), sampler.refresher(), details_columns, elevated);
         let mut services = ServicesPage::new(toasts.notifier(), sampler.refresher());
+        let mut startup = StartupPage::new(toasts.notifier(), elevated);
+        let users = UsersPage::new(toasts.notifier(), sampler.refresher());
         match page {
             Page::Disk => disk.on_show(),
             Page::Performance => performance.on_show(&ctx),
             Page::Services => services.on_show(),
-            Page::Processes | Page::Details => {}
+            Page::Startup => startup.on_show(),
+            Page::Processes | Page::Details | Page::AppHistory | Page::Users => {}
         }
         Self {
             snapshot: sampler.latest(),
@@ -107,6 +116,9 @@ impl TaskManagerApp {
             details,
             services,
             disk,
+            app_history: AppHistoryPage::new(),
+            startup,
+            users,
             toasts,
             run_dialog: None,
         }
@@ -116,15 +128,19 @@ impl TaskManagerApp {
         if page == self.page {
             return;
         }
-        if self.page == Page::Disk {
-            self.disk.on_hide();
+        match self.page {
+            Page::Disk => self.disk.on_hide(),
+            Page::Startup => self.startup.on_hide(),
+            Page::AppHistory => self.app_history.on_hide(),
+            _ => {}
         }
         self.page = page;
         match page {
             Page::Disk => self.disk.on_show(),
             Page::Performance => self.performance.on_show(&self.toasts.notifier().ctx().clone()),
             Page::Services => self.services.on_show(),
-            Page::Processes | Page::Details => {}
+            Page::Startup => self.startup.on_show(),
+            Page::Processes | Page::Details | Page::AppHistory | Page::Users => {}
         }
         self.update_demand();
     }
@@ -332,8 +348,27 @@ impl eframe::App for TaskManagerApp {
                 self.services.ui(ctx, &self.snapshot);
             }
             Page::Disk => self.disk.ui(ctx),
+            Page::Startup => self.startup.ui(ctx),
+            Page::Users => {
+                self.snapshot = self.sampler.latest();
+                self.users.ui(ctx, &self.snapshot);
+            }
+            Page::AppHistory => {
+                self.snapshot = self.sampler.latest();
+                self.app_history.ui(ctx, &self.snapshot);
+                if std::mem::take(&mut self.app_history.clear_requested) {
+                    self.sampler.clear_app_history();
+                    self.sampler.refresher().refresh_now();
+                }
+            }
         }
-        let nav = self.processes.nav.take().or(self.details.nav.take()).or(self.services.nav.take());
+        let nav = self
+            .processes
+            .nav
+            .take()
+            .or(self.details.nav.take())
+            .or(self.services.nav.take())
+            .or(self.users.nav.take());
         if let Some(nav) = nav {
             self.navigate(nav);
             ctx.request_repaint();
@@ -374,7 +409,8 @@ fn demand_for(page: Page, shown: ColumnsShown, elevated: bool) -> Demand {
     };
     Demand {
         // The Performance page uses the process list for compressed memory.
-        processes: matches!(page, Page::Processes | Page::Performance | Page::Details),
+        // Users sums per-session usage from the process list.
+        processes: matches!(page, Page::Processes | Page::Performance | Page::Details | Page::Users),
         extras: page == Page::Details && shown.details_extras,
         gpu,
         // Starting a trace session needs admin; without it the column
@@ -384,6 +420,8 @@ fn demand_for(page: Page, shown: ColumnsShown, elevated: bool) -> Demand {
         // Service Host names, "Go to service(s)", and the Services page.
         services: matches!(page, Page::Processes | Page::Details | Page::Services),
         services_live: page == Page::Services,
+        users: page == Page::Users,
+        app_history: page == Page::AppHistory,
     }
 }
 
@@ -411,7 +449,7 @@ pub fn relaunch_elevated(notifier: &Notifier, page: Page) {
 }
 
 /// Expands `%VAR%` references, as the Run dialog does.
-fn expand_env(s: &str) -> String {
+pub fn expand_env(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(start) = rest.find('%') {

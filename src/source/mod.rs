@@ -15,6 +15,7 @@ pub mod net_trace;
 mod nt_source;
 mod sysinfo_source;
 
+pub use handle::eco_qos;
 pub use nt_source::NtSource;
 pub use sysinfo_source::SysinfoSource;
 

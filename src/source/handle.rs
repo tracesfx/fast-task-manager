@@ -5,8 +5,9 @@ use std::path::PathBuf;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessInformation, OpenProcess, ProcessPowerThrottling, QueryFullProcessImageNameW, PROCESS_ACCESS_RIGHTS,
+    PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 /// Seconds between 1601-01-01 (FILETIME epoch) and 1970-01-01.
@@ -29,6 +30,22 @@ impl Drop for ProcHandle {
     fn drop(&mut self) {
         unsafe { CloseHandle(self.0) };
     }
+}
+
+/// Whether a process has EcoQoS (execution speed throttling) switched on,
+/// the "efficiency" half of Task Manager's Efficiency mode.
+pub fn eco_qos(pid: u32) -> Option<bool> {
+    let h = ProcHandle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let mut state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: 0,
+        StateMask: 0,
+    };
+    let ok = unsafe {
+        GetProcessInformation(h.0, ProcessPowerThrottling, std::ptr::from_mut(&mut state).cast(), size_of_val(&state) as u32)
+    };
+    let bit = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    (ok != 0).then_some(state.ControlMask & bit != 0 && state.StateMask & bit != 0)
 }
 
 /// Full path of a process's executable; `None` if it can't be opened

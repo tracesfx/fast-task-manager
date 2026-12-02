@@ -208,7 +208,14 @@ pub fn text(col: Col, p: &ProcessInfo, now: u64) -> String {
     match col {
         Col::Name => p.name.clone(),
         Col::Pid => p.pid.to_string(),
-        Col::Status => if c.suspended { "Suspended" } else { "Running" }.into(),
+        Col::Status => if c.suspended {
+            "Suspended"
+        } else if p.efficiency {
+            "Efficiency mode"
+        } else {
+            "Running"
+        }
+        .into(),
         Col::User => x.and_then(|x| x.user.clone()).unwrap_or_default(),
         Col::Session => c.session_id.to_string(),
         Col::Cpu => format!("{:02.0}", p.cpu_percent),

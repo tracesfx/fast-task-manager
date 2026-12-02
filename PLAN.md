@@ -120,7 +120,12 @@ gone.
   - When not elevated, the column header shows "Admin required" with a relaunch button.
 - **GPU per process:** PDH `GPU Engine(pid_*)` and `GPU Process Memory`, only while that column is visible.
 
-## Phase 6: Startup apps, Users, App history, Efficiency mode
+## Phase 6: Startup apps, Users, App history, Efficiency mode — done
+
+Done as planned; App history uses own tracking (open question 1's recommendation).
+Efficiency mode status is read only for processes at Idle base priority (the mode
+always sets it), so EcoQoS set by an app on a normal-priority process isn't shown.
+Startup folder shortcuts are resolved by parsing the .lnk's LinkInfo (no COM).
 
 - **Startup apps:**
   - Entries come from the HKCU and HKLM `Run` keys (including WOW6432Node) and the user and common Startup folders.

@@ -23,6 +23,8 @@ use crate::services::{self, ServiceEntry};
 use crate::perf::{PerfCollector, PerfData};
 use crate::source::extras::ExtrasCache;
 use crate::source::net_trace::{self, NetTracer};
+use crate::app_history::{app_key, AppHistory, HistoryView};
+use crate::users::{self, UserSession};
 use crate::source::{ProcessSource, RawSample};
 
 /// How long to wait after a priming sample before the first real one, so the
@@ -32,6 +34,8 @@ const PRIME_WAIT: Duration = Duration::from_millis(250);
 const EXTRAS_BUDGET: Duration = Duration::from_millis(30);
 /// Re-list services every this many samples (every sample on the Services page).
 const SERVICES_EVERY: u64 = 5;
+/// Base priority of the Idle (Low) priority class.
+const IDLE_BASE_PRIORITY: i32 = 4;
 /// Kernel pseudo-processes and early boot processes without a readable path.
 const WINDOWS_NAMES: [&str; 9] = [
     "Registry",
@@ -44,6 +48,10 @@ const WINDOWS_NAMES: [&str; 9] = [
     "services.exe",
     "lsass.exe",
 ];
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
 
 /// What the visible UI needs from the sampler.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,12 +71,16 @@ pub struct Demand {
     /// Per-process network traffic (a network column is visible and the
     /// app is elevated). Implies `processes`.
     pub net: bool,
+    /// The Users page: the session list.
+    pub users: bool,
+    /// The App history page: publish the totals.
+    pub app_history: bool,
 }
 
 impl Demand {
     /// Whether a visible page uses snapshots at all.
     fn any(self) -> bool {
-        self.processes || self.extras || self.performance || self.services
+        self.processes || self.extras || self.performance || self.services || self.users || self.app_history
     }
 
     fn wants_processes(self) -> bool {
@@ -80,6 +92,7 @@ enum Control {
     SetInterval(Duration),
     SetDemand(Demand),
     RefreshNow,
+    ClearAppHistory,
     Stop,
 }
 
@@ -129,6 +142,7 @@ impl SamplerHandle {
                             Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                             Ok(Control::SetInterval(d)) => interval = d,
                             Ok(Control::SetDemand(d)) => demand = d,
+                            Ok(Control::ClearAppHistory) => sampler.clear_history(),
                             Ok(Control::RefreshNow) | Err(RecvTimeoutError::Timeout) => {}
                         }
                     }
@@ -150,10 +164,12 @@ impl SamplerHandle {
                             demand = d;
                         }
                         Ok(Control::RefreshNow) => {}
+                        Ok(Control::ClearAppHistory) => sampler.clear_history(),
                         Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                         Err(RecvTimeoutError::Timeout) => {}
                     }
                 }
+                sampler.history.save();
             })
             .expect("failed to spawn sampler thread");
 
@@ -177,6 +193,11 @@ impl SamplerHandle {
     /// Tell the sampler what the visible UI needs; call only on change.
     pub fn set_demand(&self, demand: Demand) {
         let _ = self.ctrl.send(Control::SetDemand(demand));
+    }
+
+    /// Deletes the app history totals; the next snapshot shows the change.
+    pub fn clear_app_history(&self) {
+        let _ = self.ctrl.send(Control::ClearAppHistory);
     }
 
     pub fn refresher(&self) -> Refresher {
@@ -224,6 +245,11 @@ struct Sampler<S> {
     /// Bytes per PID since `net_taken` (reused buffer).
     net_bytes: HashMap<u32, net_trace::Bytes>,
     net_taken: Instant,
+    history: AppHistory,
+    /// (cpu ms, total I/O bytes) per process of this sample (reused buffer),
+    /// in the same order as the process list.
+    history_buf: Vec<(u64, u64)>,
+    sessions: Arc<Vec<UserSession>>,
 }
 
 impl<S: ProcessSource> Sampler<S> {
@@ -246,7 +272,14 @@ impl<S: ProcessSource> Sampler<S> {
             net_state: NetTrace::Off,
             net_bytes: HashMap::new(),
             net_taken: Instant::now(),
+            history: AppHistory::load(),
+            history_buf: Vec::new(),
+            sessions: Arc::default(),
         }
+    }
+
+    fn clear_history(&mut self) {
+        self.history.clear(unix_now());
     }
 
     /// Forget previous counters, so the next sample is a new baseline.
@@ -272,6 +305,7 @@ impl<S: ProcessSource> Sampler<S> {
         let cores = self.raw.system.per_core_percent.len().max(1) as f64;
 
         self.next_prev.clear();
+        self.history_buf.clear();
         let mut processes = Vec::with_capacity(self.raw.processes.len());
         for p in self.raw.processes.drain(..) {
             let (cpu_percent, read_rate, write_rate) = match (self.prev.get(&p.pid), elapsed_secs)
@@ -290,6 +324,7 @@ impl<S: ProcessSource> Sampler<S> {
                 _ => (0.0, 0, 0),
             };
 
+            self.history_buf.push((p.cpu_time.as_millis() as u64, p.read_bytes_total + p.write_bytes_total));
             self.next_prev.insert(
                 p.pid,
                 PrevCounters {
@@ -319,6 +354,7 @@ impl<S: ProcessSource> Sampler<S> {
                 services: Vec::new(),
                 gpu: None,
                 net: None,
+                efficiency: false,
             });
         }
         std::mem::swap(&mut self.prev, &mut self.next_prev);
@@ -328,6 +364,11 @@ impl<S: ProcessSource> Sampler<S> {
         }
         if demand.wants_processes() {
             self.classify(&mut processes);
+            // Efficiency mode always comes with Idle priority, so only those
+            // few processes need a handle.
+            for p in processes.iter_mut().filter(|p| p.counters.base_priority == IDLE_BASE_PRIORITY && p.pid > 4) {
+                p.efficiency = crate::source::eco_qos(p.pid).unwrap_or(false);
+            }
         }
 
         if demand.extras {
@@ -339,6 +380,18 @@ impl<S: ProcessSource> Sampler<S> {
             self.extras.end();
         } else if !self.extras.is_empty() {
             self.extras.clear();
+        }
+
+        let now_unix = unix_now();
+        if demand.wants_processes() {
+            let items = processes.iter().zip(&self.history_buf).map(|(p, &(cpu, io))| {
+                (p.pid, p.start_time, p.exe.as_deref(), p.name.as_str(), cpu, io)
+            });
+            self.history.observe(now_unix, items);
+        }
+        self.history.save_if_due();
+        if demand.users && (self.seq.is_multiple_of(SERVICES_EVERY) || self.sessions.is_empty()) {
+            self.sessions = Arc::new(users::sessions());
         }
 
         self.update_net(demand.net);
@@ -353,6 +406,9 @@ impl<S: ProcessSource> Sampler<S> {
                     sent_per_sec: (b.sent as f64 / secs) as u64,
                     received_per_sec: (b.received as f64 / secs) as u64,
                 });
+                if b.sent + b.received > 0 {
+                    self.history.add_net(app_key(p.exe.as_deref(), &p.name), &p.name, b.sent + b.received);
+                }
             }
         }
 
@@ -372,16 +428,15 @@ impl<S: ProcessSource> Sampler<S> {
         self.seq += 1;
         Snapshot {
             seq: self.seq,
-            unix_time: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
+            unix_time: now_unix,
             processes: Arc::clone(&self.last_processes),
             system: self.raw.system.clone(),
             sample_cost,
             perf: Arc::clone(&self.last_perf),
             services: Arc::clone(&self.last_services),
             net_trace: self.net_state,
+            sessions: Arc::clone(&self.sessions),
+            app_history: demand.app_history.then(|| Arc::<HistoryView>::new(self.history.view())),
         }
     }
 

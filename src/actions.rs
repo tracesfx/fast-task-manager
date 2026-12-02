@@ -22,7 +22,9 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::{
-    GetProcessAffinityMask, GetProcessTimes, OpenProcess, SetPriorityClass, SetProcessAffinityMask,
+    GetProcessAffinityMask, GetProcessTimes, OpenProcess, ProcessPowerThrottling, SetPriorityClass,
+    SetProcessAffinityMask, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     TerminateProcess, WaitForSingleObject, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS,
     HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_ACCESS_RIGHTS,
     PROCESS_CREATION_FLAGS, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -126,6 +128,9 @@ pub enum Request {
     Properties(PathBuf),
     /// Web search for a process name.
     SearchOnline(String),
+    /// Turn Efficiency mode on (EcoQoS + Low priority) or off (system-managed
+    /// QoS + Normal priority).
+    Efficiency(Vec<ProcTarget>, bool),
 }
 
 #[derive(Clone, Debug)]
@@ -154,6 +159,7 @@ fn run(request: Request) -> Option<Outcome> {
         Request::OpenLocation(path) => open_location(&path),
         Request::Properties(path) => properties(&path),
         Request::SearchOnline(query) => search_online(&query),
+        Request::Efficiency(targets, on) => Some(set_efficiency(&targets, on)),
     }
 }
 
@@ -400,6 +406,49 @@ fn set_priority(targets: &[ProcTarget], priority: Priority) -> Outcome {
         .collect();
     let done = format!("Set {} priority for", priority.label());
     summarize(targets, &results, &done, "change the priority of")
+}
+
+fn set_efficiency(targets: &[ProcTarget], on: bool) -> Outcome {
+    let results: Vec<_> = targets
+        .iter()
+        .map(|t| {
+            if is_critical(t) {
+                return Err(Failure::Critical);
+            }
+            let h = open(t, PROCESS_SET_INFORMATION)?;
+            // Off: hand QoS back to the system rather than forcing HighQoS.
+            let bit = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+            let state = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: if on { bit } else { 0 },
+                StateMask: if on { bit } else { 0 },
+            };
+            let size = size_of_val(&state) as u32;
+            if unsafe { SetProcessInformation(h.0, ProcessPowerThrottling, std::ptr::from_ref(&state).cast(), size) } == 0 {
+                return Err(Failure::last_error());
+            }
+            let class = if on { IDLE_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS };
+            if unsafe { SetPriorityClass(h.0, class) } == 0 {
+                return Err(Failure::last_error());
+            }
+            Ok(())
+        })
+        .collect();
+    let done = if on { "Turned on Efficiency mode for" } else { "Turned off Efficiency mode for" };
+    summarize(targets, &results, done, "change Efficiency mode of")
+}
+
+/// Efficiency mode's EcoQoS only takes effect on Windows 11; on Windows 10
+/// only the priority part does.
+pub fn efficiency_label() -> &'static str {
+    static LABEL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    LABEL.get_or_init(|| {
+        if crate::registry::windows_build() >= 22_000 {
+            "Efficiency mode"
+        } else {
+            "Efficiency mode (priority only on Windows 10)"
+        }
+    })
 }
 
 fn open_location(path: &Path) -> Option<Outcome> {

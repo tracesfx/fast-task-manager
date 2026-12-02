@@ -258,7 +258,7 @@ fn account_name(sid: &[u8]) -> Option<String> {
 }
 
 /// FileDescription and CompanyName from an executable's version resource.
-fn version_strings(exe: &Path) -> (Option<String>, Option<String>) {
+pub fn version_strings(exe: &Path) -> (Option<String>, Option<String>) {
     let path = wide(exe.as_os_str());
     let size = unsafe { GetFileVersionInfoSizeW(path.as_ptr(), ptr::null_mut()) };
     if size == 0 {

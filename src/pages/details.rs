@@ -338,6 +338,9 @@ impl DetailsPage {
         } else if ui.button("Suspend process").clicked() {
             pick(ui, Request::Suspend(vec![target.clone()]));
         }
+        if ui.button(format!("{} {}", if p.efficiency { "✔" } else { "🍃" }, actions::efficiency_label())).clicked() {
+            pick(ui, Request::Efficiency(vec![target.clone()], !p.efficiency));
+        }
         ui.menu_button("Set priority", |ui| {
             for priority in Priority::ALL {
                 if ui.button(priority.label()).clicked() {

@@ -158,6 +158,8 @@ pub struct ProcessInfo {
     pub gpu: Option<ProcGpu>,
     /// `None` unless the network trace is running.
     pub net: Option<ProcNet>,
+    /// Efficiency mode: Low (Idle) priority with EcoQoS on.
+    pub efficiency: bool,
 }
 
 impl ProcessInfo {
@@ -204,4 +206,8 @@ pub struct Snapshot {
     /// All services, refreshed while a page that shows them is visible.
     pub services: Arc<Vec<crate::services::ServiceEntry>>,
     pub net_trace: NetTrace,
+    /// Signed-in sessions, refreshed while the Users page is visible.
+    pub sessions: Arc<Vec<crate::users::UserSession>>,
+    /// App history totals, only while the App history page is visible.
+    pub app_history: Option<Arc<crate::app_history::HistoryView>>,
 }
