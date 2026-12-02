@@ -7,16 +7,18 @@
 //! KernelTime/UserTime and I/O transfer counts per process.
 //!
 //! `NtSource` is the default backend. `SysinfoSource` stays available for
-//! comparison (`--sysinfo`).
+//! comparison when built with feature `sysinfo` (`--sysinfo` selects it).
 
 pub mod extras;
 mod handle;
 pub mod net_trace;
 mod nt_source;
+#[cfg(feature = "sysinfo")]
 mod sysinfo_source;
 
 pub use handle::eco_qos;
 pub use nt_source::NtSource;
+#[cfg(feature = "sysinfo")]
 pub use sysinfo_source::SysinfoSource;
 
 use std::path::PathBuf;

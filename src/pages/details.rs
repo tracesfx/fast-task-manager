@@ -46,6 +46,8 @@ pub struct DetailsPage {
     scroll_to_selected: bool,
     affinity: Option<AffinityDialog>,
     pub nav: Option<Nav>,
+    /// Set by the shell: this pane gets the keyboard (Delete).
+    pub keys: bool,
     elevated: bool,
 }
 
@@ -68,6 +70,7 @@ impl DetailsPage {
             scroll_to_selected: false,
             affinity: None,
             nav: None,
+            keys: true,
             elevated,
         }
     }
@@ -120,9 +123,10 @@ impl DetailsPage {
         self.dirty = false;
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context, snapshot: &Arc<Snapshot>) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, snapshot: &Arc<Snapshot>) {
+        let ctx = &ui.ctx().clone();
         self.snapshot = Arc::clone(snapshot);
-        egui::TopBottomPanel::top("details_controls").show(ctx, |ui| {
+        egui::TopBottomPanel::top("details_controls").show_inside(ui, |ui| {
             ui.add_space(4.0);
             self.controls(ui);
             ui.add_space(4.0);
@@ -131,12 +135,12 @@ impl DetailsPage {
             self.rebuild();
         }
         let mut request = None;
-        egui::CentralPanel::default().show(ctx, |ui| request = self.table(ui));
+        egui::CentralPanel::default().show_inside(ui, |ui| request = self.table(ui));
         if let Some(r) = request {
             self.run(r);
         }
 
-        if ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+        if self.keys && ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
             if let Some(p) = self.selected_process() {
                 let t = ProcTarget::of(p);
                 self.run(Request::End(vec![t]));
@@ -260,7 +264,7 @@ impl DetailsPage {
                                     .on_hover_text("Per-process network traffic needs administrator rights. Click to restart as administrator.")
                                     .clicked()
                                 {
-                                    crate::app::relaunch_elevated(&self.notifier, crate::pages::Page::Details);
+                                    crate::app::relaunch_elevated(&self.notifier, crate::layout::Pane::Details);
                                 }
                             } else if let NetTrace::Failed(code) = self.snapshot.net_trace {
                                 ui.label("⚠").on_hover_text(format!("The network trace could not start (error {code})."));

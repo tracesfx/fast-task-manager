@@ -1,6 +1,7 @@
 # Fast Task Manager
 
-Windows-only task manager in Rust (eframe/egui 0.31, sysinfo 0.34, windows-sys 0.59).
+Windows-only task manager in Rust (eframe/egui 0.31, egui_dock 0.16, egui_plot 0.32,
+windows-sys 0.59; sysinfo 0.34 only behind feature `sysinfo`).
 Goals: idle under ~1% CPU and ~50 MB RAM; the UI never blocks on polling.
 
 ## Build & environment gotchas
@@ -14,18 +15,35 @@ Goals: idle under ~1% CPU and ~50 MB RAM; the UI never blocks on polling.
   without a reset); report the block instead. The debug build has generally been allowed to run.
 - Release profile: `lto = "fat"`, `opt-level = 3`, `codegen-units = 1`, `panic = "abort"`, `strip = true`.
   Release builds hide the console (`windows_subsystem = "windows"`).
-- sysinfo is built with `default-features = false, features = ["system"]` (no rayon pool).
-  0.34 is the minimum: `Process::accumulated_cpu_time` doesn't exist in 0.33. It is only
-  the `--sysinfo` A/B fallback now; drop it once the native backend has proven itself.
-- Checks: `cargo clippy --all-targets` (currently clean), `cargo test` (unit tests next to
+- Features: `sysinfo` (the old backend for A/B comparison: `--sysinfo` selects it at
+  runtime; without the feature the flag shows a toast and uses the native backend) and
+  `puffin` (profiler, `src/profiler.rs`). sysinfo is built with `default-features = false,
+  features = ["system"]` (no rayon pool); 0.34 is the minimum (`accumulated_cpu_time`).
+  Drop it once the native backend has proven itself.
+- Profiling: `cargo run --release --features puffin` and connect `puffin_viewer` to
+  127.0.0.1:8585, or set `FTM_PROFILE_LOG=<file>` for a text summary (frames/s, time and
+  allocations per `profile_scope!` section, eframe's main-thread breakdown, Rust heap in
+  use). Collection starts after `FTM_PROFILE_SKIP` s (default 15). `profile_scope!`
+  (defined in `main.rs`) is a no-op without the feature.
+- Files in `%APPDATA%\FastTaskManager\`: `settings.ini` (saved when a setting changes
+  and on exit), `layout.ron` (the dock, saved on exit and on a preset), `app_history.tsv`.
+  Running the app for measurements rewrites them; back them up first.
+- Releases: push a `vX.Y.Z` tag matching `Cargo.toml`; `.github/workflows/release.yml`
+  builds the Inno Setup installer (`installer/fast-task-manager.iss`) and a portable zip.
+  Keep the installer's `AppId` unchanged so a new setup upgrades in place.
+- Checks: `cargo clippy --all-targets` and `--all-features` (both clean), `cargo test
+  --features sysinfo` (unit tests next to
   the code; `disk::tests` scans real folders, and `mft_scan_finds_fresh_files` reads the
   whole C: MFT when elevated, else skips). `.github/workflows/ci.yml` runs both on
   `windows-latest` (clippy with `-D warnings`; the runner is elevated, so the MFT test
   runs and prints its timing), since Smart App Control often blocks the test binary locally.
-- From Linux, `cargo clippy --target x86_64-pc-windows-gnu --all-targets` type-checks the
-  Windows code. `src/disk/{tree,ntfs,render}.rs`, `src/squarify.rs` and `src/format.rs`
-  have no Win32 calls, so their tests can run on Linux via a scratch crate that
-  `#[path]`-includes them.
+- From Linux, `cargo clippy --target x86_64-pc-windows-gnu --all-targets` (and
+  `--all-features`) type-checks the Windows code. `src/disk/{tree,ntfs,render}.rs`,
+  `src/squarify.rs`, `src/format.rs`, `layout.rs`, `settings.rs`, `history.rs`,
+  `graphs.rs`, `treemap.rs`, `view.rs`, `columns.rs` and `model.rs` have no Win32 calls, so
+  their tests can run on Linux via a scratch crate that `#[path]`-includes them (stub
+  `perf`, `services`, `users`, `app_history` with the few types `model.rs` names, and
+  define an empty `profile_scope!`).
 - Measuring: `fast-task-manager.exe --bench 60 [--bench-scan C:\] [--bench-out f.md]`
   runs the sampler + view builds headless and reports own CPU (% of one core) and
   memory as a Markdown table (no history is recorded: `FTM_NO_HISTORY`). The CI `bench`
@@ -38,10 +56,22 @@ Goals: idle under ~1% CPU and ~50 MB RAM; the UI never blocks on polling.
 
 ## Architecture (data flows top to bottom)
 
-Pages: `src/app.rs` is the shell (menu bar, page tabs, Run new task dialog, toasts,
-settings). Each page in `src/pages/` draws its own panels below the nav bar. Only the
-visible page does work: switching pages sends the sampler a new `Demand`, and pages
-free their data on hide. See `PLAN.md` for the phased roadmap.
+Window: `src/app.rs` is the shell: menu bar (File, View = open/close panes, Layout =
+presets, Settings), the totals bar (`graphs::totals` + counts, refresh interval), then an
+`egui_dock` `DockArea` of panes, toasts, the Settings window and the Run new task dialog.
+`src/layout.rs` defines `Pane` (every page plus Treemap, App details, Top apps), the
+presets (Default, Overview, Visual, Detailed, Tabs only, Compact) and open/close/focus;
+the user drags tabs to split, resize, tab together or float panes, and the layout is
+saved to `layout.ron`. Each page in `src/pages/` draws into the `Ui` its pane gets
+(panels via `show_inside`). Only visible panes (the active tab of each leaf,
+`layout::visible`) do work: after drawing (and before, for last frame's clicks) the
+shell calls pages' `on_show`/`on_hide` on visibility changes and sends the sampler a new
+`Demand` built from the visible panes, the processes table's columns, the treemap's
+metrics and Details' columns. Keyboard shortcuts (Delete, Backspace, Ctrl+F) go to the
+pane in the focused leaf (`keys` flag on Processes / Details / Disk). Cross-pane
+requests are `pages::Nav` (Go to details/services, App details, toggle a pane). Ctrl+Tab
+cycles the focused leaf's tabs. Compact shrinks the window and sets always-on-top;
+leaving it restores the size (`compact_restore`). See `PLAN.md` for the phased roadmap.
 
 - `src/source/` — `ProcessSource` trait. Backends report **raw cumulative counters**
   (CPU time, total bytes read/written), not rates, into a reused `RawSample` buffer,
@@ -96,6 +126,19 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
   kernel pseudo-process, else Background) and attaches its services and a
   "Service Host: X" label for svchost. Services (`Demand::services`) are re-listed every
   5th sample, every sample on the Services page (`services_live`).
+- `src/history.rs` — the last 5 min (`WINDOW`): system points (CPU, used RAM, physical
+  disk R/W from `perf.disks`, GPU % while the GPU counters run, top-5 apps by CPU) and
+  CPU + working set per app group (`view::group_key`). Recorded **on the sampler thread**
+  after each publish (`Sample::of` outside the lock, `push` under it); group points only
+  from samples that read the process list. Group series are indexed by sample number
+  (timestamps live in the system series); gaps are zero-filled; groups unseen for 60 s
+  are dropped. Shared as `Arc<Mutex<History>>`; the UI locks it once per frame. Not the
+  same as `app_history` (long-term totals for the App history page).
+- `src/graphs.rs` — egui_plot graphs of `History`: the totals bar's small CPU/RAM/disk/GPU
+  plots (hovering CPU lists that moment's top apps), the Processes table's CPU history
+  sparkline (Apps mode only; hand-painted mesh, one column per pixel), and App details'
+  CPU/memory plots. x = seconds relative to the newest sample, so graphs change only on a
+  snapshot; interactions are disabled.
 - `src/model.rs` — immutable `Snapshot`, `ProcessInfo` (+ `ProcCounters`,
   `Option<Arc<ProcExtras>>`), `SystemTotals` (+ commit, cache, pools, handles, threads).
 - `src/view.rs` — snapshot → table rows. PID 0 (System Idle Process) is in the snapshot
@@ -110,10 +153,12 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
   processes), full-memory dump to `%TEMP%\<name>.DMP`, Properties (`SHObjectProperties`),
   search online (Bing), open file location (`explorer /select,"..."` via `raw_arg`). Each request runs on its own thread and
   returns an `Outcome` shown as a toast.
-- `src/treemap.rs` — live treemap (resizable panel above the table, toggle in the
-  controls row). Own squarified layout over app groups (`ViewState::app_groups`,
-  filter-aware, any mode); size/color metric selectable (Memory/CPU/Disk I/O); color
-  is a fixed log scale (not relative to the max). Tiles below `MIN_TILE_AREA` px² go
+- `src/treemap.rs` — live treemap (the Treemap pane). Own squarified layout over app
+  groups (`ViewState::app_groups`, filter-aware, any mode); size/color metric selectable
+  (Memory/CPU/Disk I/O/GPU/GPU memory; a GPU metric adds `Demand::gpu` while the pane is
+  visible); color is a fixed log scale (not relative to the max) through the configurable
+  gradient (Settings). Label galleys are cached per tile (invalidated by width, color, or
+  a new egui font atlas, tracked by `Weak` pointer). Tiles below `MIN_TILE_AREA` px² go
   into "Other" (with hysteresis). Layout order is stable: previous order, and a tile
   only overtakes its predecessor when `REORDER_RATIO`× bigger. Double-click a group
   drills into its processes (breadcrumb / Backspace / mouse-back to return). Clicking
@@ -123,12 +168,17 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
   right, `HISTORY` slots), CPU overall / per-logical-processor toggle, details grids.
   Demands processes (compressed memory = "Memory Compression" working set) and
   `performance` (current clock via `CallNtPowerInformation`, GPU counters).
-- `src/pages/processes.rs` — Processes page: totals panel (incl. committed memory,
-  threads, handles), mode buttons + filter, treemap, table (row tooltip with the
-  process's counters; "Suspended" marker), context menus. Optional GPU % and Network
-  columns (header right-click; saved as `process_gpu` / `process_network`; group rows
-  sum them). Network headers here and on Details show "Admin required" (click to
-  relaunch elevated) when not elevated, or ⚠ with the error if the trace failed.
+- `src/pages/processes.rs` — three panes sharing one `ViewState`: Processes (mode
+  buttons, filter, Treemap pane toggle, table with row tooltip of the process's counters,
+  "Suspended" marker, context menus), Treemap and App details (the selected app's
+  history plots and processes; follows the selection, also "App details" in the context
+  menu and Top apps). `refresh` runs once per frame before the dock. Table columns
+  (`settings::TableColumn`: incl. CPU history, GPU %, GPU memory, Network) are ordered and
+  shown per `Settings::columns` (header right-click toggles, Settings window reorders);
+  group rows sum GPU/network. Network headers here and on Details show "Admin required"
+  (click to relaunch elevated) when not elevated, or ⚠ with the error if the trace failed.
+  Mode and sort are saved. `src/pages/top_apps.rs` — Top apps pane (CPU/RAM/GPU bars,
+  disk, top 5 apps from the history, per-core bars).
 - `src/columns.rs` — Details page column registry: id (settings), label, width, numeric,
   `source` (`Basic` / `Extras` / `Gpu` / `Net`, which drives `Demand`); `text` and a
   quantized `key` per column (`Key::Num` / lowercase `Key::Text`). Network rates show as
@@ -158,7 +208,18 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
   dialog). The tree is `Arc<RwLock<DiskTree>>` (render worker reads, delete writes).
 - `src/shell.rs` — elevation check/relaunch (`runas`), Run new task, `SHFileOperationW`
   delete, folder picker. Call from worker threads (they can block on UAC/dialogs).
-- `src/settings.rs` — `%APPDATA%\FastTaskManager\settings.ini`, hand-parsed `key=value`.
+- `src/settings.rs` — `%APPDATA%\FastTaskManager\settings.ini`, hand-parsed `key=value`
+  (unknown keys/bad values ignored; old `process_gpu`/`process_network` flags map to
+  column visibility), and the Settings window: refresh interval, totals bar,
+  always-on-top, hotkey, theme/accent/text size, UI scale (= egui zoom, also Ctrl +/-),
+  treemap default metrics + gradient, Processes column order/visibility. The shell
+  pushes settings to egui/sampler/window/treemap only when they differ from `Applied`.
+- `src/hotkey.rs` — global Ctrl+Alt+T show/hide: `RegisterHotKey` on its own thread with
+  a `GetMessageW` loop; shows/hides via Win32 `ShowWindow` (a window hidden through eframe
+  stops running `update`). If registering fails (another program or instance), a toast
+  says so and it isn't retried until the setting is toggled; the setting stays on.
+- `src/profiler.rs` — feature `puffin` only: puffin_http server, a counting global
+  allocator, `Section` (behind `profile_scope!`) and the summary log.
 - `src/registry.rs` — 64-bit-view registry helpers (list values, DWORD/string, write binary,
   Windows build number).
 - `src/startup.rs` + `src/pages/startup.rs` — Startup apps: HKCU/HKLM `Run` (+ HKLM
@@ -193,11 +254,19 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
 
 ## Invariants — keep these when changing code
 
+- **Hidden panes cost nothing.** Pane visibility drives `Demand` and `on_show`/`on_hide`;
+  a pane behind another tab is not drawn and its data isn't collected (the totals bar,
+  while shown, wants the process list).
+- **No per-frame work that scales with the process count** in the table (virtualized,
+  numeric cells painted without a child `Ui`) or App details (members cached per
+  snapshot); don't recompute group keys for every process per frame.
+
 - **Repaint only on demand.** The UI repaints on input, on `request_repaint()` from
   the sampler after a publish, after an action completes, via `request_repaint_after`
   while a toast is visible, or while a treemap transition runs (≤300 ms after a layout
   change, and only if a tile enters/leaves or a corner moves ≥ `MIN_MOVE` (3 px);
-  smaller moves and color changes snap). The Disk page adds: a 100 ms
+  smaller moves and color changes snap). History graphs only change with a snapshot.
+  The Disk page adds: a 100 ms
   `request_repaint_after` only while a scan is running (progress line), and one repaint
   when the treemap worker finishes a raster. Never add continuous repaints/animations.
   Measured (release, Processes page, 1 s): 2 frames/s at rest (snapshot + egui's
@@ -232,6 +301,14 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
 
 ## Status / known gaps
 
+- The dockable layout (v0.2.0, merged from the `awesome-keller` branch's dock, history
+  graphs, App details, Top apps/Compact, hotkey, appearance settings, treemap gradient
+  and GPU metrics, profiler, release workflow) is type-checked for Windows and its pure
+  logic unit-tested on Linux, but not yet run on a real machine: check pane drawing
+  (panels inside panes), the presets, floating windows and the hotkey by eye. Frame
+  rates with several panes visible are unmeasured (`FTM_FRAMES`).
+- The totals bar's GPU graph appears only while the GPU counters run (Performance pane
+  visible); total VRAM isn't in the totals bar.
 - Measured release (phase 7, 295 processes, 1 s): headless sampler + views 0.73% of one
   core, 17 MB WS / 3 MB private. GUI idle on Processes 3–8% of one core, 155 MB WS /
   88 MB private — the GL driver, not our heap. The 50 MB goal needs another renderer:

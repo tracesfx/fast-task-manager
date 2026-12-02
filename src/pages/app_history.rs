@@ -82,7 +82,8 @@ impl AppHistoryPage {
         self.dirty = false;
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context, snapshot: &Arc<Snapshot>) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, snapshot: &Arc<Snapshot>) {
+        let ctx = &ui.ctx().clone();
         if let Some(v) = &snapshot.app_history {
             if !Arc::ptr_eq(v, &self.view) {
                 self.view = Arc::clone(v);
@@ -92,7 +93,7 @@ impl AppHistoryPage {
         if self.dirty || self.built_seq != snapshot.seq {
             self.rebuild(snapshot.seq);
         }
-        egui::TopBottomPanel::top("history_controls").show(ctx, |ui| {
+        egui::TopBottomPanel::top("history_controls").show_inside(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if self.view.since != 0 {
@@ -113,7 +114,7 @@ impl AppHistoryPage {
             });
             ui.add_space(4.0);
         });
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show_inside(ui, |ui| {
             if self.view.apps.is_empty() {
                 ui.weak("Nothing recorded yet. Usage is added up while the app runs.");
                 return;

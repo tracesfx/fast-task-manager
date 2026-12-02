@@ -391,6 +391,7 @@ mod tests {
     }
 
     /// Prints the average cost of a sample for both backends (CI shows it).
+    #[cfg(feature = "sysinfo")]
     #[test]
     fn sample_cost_vs_sysinfo() {
         fn avg(src: &mut dyn ProcessSource) -> (Duration, usize) {

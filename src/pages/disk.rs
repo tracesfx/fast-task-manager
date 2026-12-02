@@ -21,7 +21,7 @@ use crate::disk::tree::{DiskTree, EXT_NONE};
 use crate::disk::volumes::{self, Volume};
 use crate::disk::{is_drive_root, Method, ScanJob};
 use crate::format;
-use crate::pages::Page;
+use crate::layout::Pane;
 use crate::shell;
 use crate::toasts::Notifier;
 
@@ -160,6 +160,8 @@ pub struct DiskPage {
     pending_delete: Option<DeleteRequest>,
     delete_tx: Sender<DeleteDone>,
     delete_rx: Receiver<DeleteDone>,
+    /// Set by the shell: this pane gets the keyboard (Backspace, Delete).
+    pub keys: bool,
 }
 
 impl DiskPage {
@@ -178,6 +180,7 @@ impl DiskPage {
             pending_delete: None,
             delete_tx,
             delete_rx,
+            keys: true,
         }
     }
 
@@ -261,11 +264,13 @@ impl DiskPage {
         }
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context) {
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
         self.poll(ctx);
+        let pane_height = ui.available_height();
         let mut events = Vec::new();
 
-        egui::TopBottomPanel::top("disk_top").show(ctx, |ui| {
+        egui::TopBottomPanel::top("disk_top").show_inside(ui, |ui| {
             ui.add_space(4.0);
             self.controls(ui);
             ui.add_space(4.0);
@@ -282,16 +287,16 @@ impl DiskPage {
                 .resizable(true)
                 .default_width(320.0)
                 .width_range(200.0..=600.0)
-                .show(ctx, |ui| types_table(ui, loaded, &tree, &mut events));
+                .show_inside(ui, |ui| types_table(ui, loaded, &tree, &mut events));
 
-            let max_map = (ctx.screen_rect().height() - 220.0).max(160.0);
+            let max_map = (pane_height - 160.0).max(160.0);
             egui::TopBottomPanel::bottom("disk_map")
                 .resizable(true)
-                .default_height(ctx.screen_rect().height() * 0.45)
+                .default_height(pane_height * 0.5)
                 .height_range(120.0..=max_map)
-                .show(ctx, |ui| treemap_panel(ui, loaded, &tree, &mut events));
+                .show_inside(ui, |ui| treemap_panel(ui, loaded, &tree, &mut events));
 
-            egui::CentralPanel::default().show(ctx, |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut loaded.tab, ListTab::Folders, "Folders");
                     ui.selectable_value(&mut loaded.tab, ListTab::Largest, "Largest files");
@@ -304,7 +309,7 @@ impl DiskPage {
             });
             drop(tree);
         } else {
-            egui::CentralPanel::default().show(ctx, |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
                 ui.add_space(40.0);
                 ui.vertical_centered(|ui| {
                     if self.scan.is_some() {
@@ -316,7 +321,9 @@ impl DiskPage {
             });
         }
 
-        self.keyboard(ctx, &mut events);
+        if self.keys {
+            self.keyboard(ctx, &mut events);
+        }
         for event in events {
             self.apply(event);
         }
@@ -397,7 +404,7 @@ impl DiskPage {
                     .on_hover_text("Administrators can read the NTFS Master File Table directly: whole drives scan in seconds.")
                     .clicked()
                 {
-                    crate::app::relaunch_elevated(&self.notifier, Page::Disk);
+                    crate::app::relaunch_elevated(&self.notifier, Pane::Disk);
                 }
             }
         });

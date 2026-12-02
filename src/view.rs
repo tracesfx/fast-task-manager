@@ -60,17 +60,74 @@ pub enum SortColumn {
     DiskRead,
     DiskWrite,
     Gpu,
+    GpuMemory,
     Network,
     Started,
     Path,
 }
 
+impl ViewMode {
+    pub const ALL: [ViewMode; 3] = [ViewMode::Apps, ViewMode::Tree, ViewMode::Processes];
+
+    /// Stable id for the settings file.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Apps => "apps",
+            Self::Tree => "tree",
+            Self::Processes => "processes",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.id() == id)
+    }
+}
+
 impl SortColumn {
+    pub const ALL: [SortColumn; 13] = [
+        Self::Pid,
+        Self::ParentPid,
+        Self::Name,
+        Self::Cpu,
+        Self::WorkingSet,
+        Self::Private,
+        Self::DiskRead,
+        Self::DiskWrite,
+        Self::Gpu,
+        Self::GpuMemory,
+        Self::Network,
+        Self::Started,
+        Self::Path,
+    ];
+
+    /// Stable id for the settings file.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Pid => "pid",
+            Self::ParentPid => "ppid",
+            Self::Name => "name",
+            Self::Cpu => "cpu",
+            Self::WorkingSet => "working_set",
+            Self::Private => "private",
+            Self::DiskRead => "disk_read",
+            Self::DiskWrite => "disk_write",
+            Self::Gpu => "gpu",
+            Self::GpuMemory => "gpu_memory",
+            Self::Network => "network",
+            Self::Started => "started",
+            Self::Path => "path",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.id() == id)
+    }
+
     /// Numeric "how much" columns sort biggest-first on first click.
     pub fn default_descending(self) -> bool {
         matches!(
             self,
-            Self::Cpu | Self::WorkingSet | Self::Private | Self::DiskRead | Self::DiskWrite | Self::Gpu | Self::Network
+            Self::Cpu | Self::WorkingSet | Self::Private | Self::DiskRead | Self::DiskWrite | Self::Gpu | Self::GpuMemory | Self::Network
         )
     }
 
@@ -90,6 +147,7 @@ impl SortColumn {
             Self::DiskWrite => format::rate_key(a.disk_write_per_sec)
                 .cmp(&format::rate_key(b.disk_write_per_sec)),
             Self::Gpu => a.gpu_percent.map(format::cpu_key).cmp(&b.gpu_percent.map(format::cpu_key)),
+            Self::GpuMemory => a.gpu_dedicated.map(format::mem_key).cmp(&b.gpu_dedicated.map(format::mem_key)),
             Self::Network => {
                 let k = |m: &Metrics| m.net_per_sec.map(|b| format::bits_key(b as f64 * 8.0));
                 k(a).cmp(&k(b))
@@ -131,6 +189,9 @@ pub struct Metrics<'a> {
     pub disk_write_per_sec: u64,
     /// `None` while not collected.
     pub gpu_percent: Option<f32>,
+    /// Dedicated and shared GPU memory; `None` while not collected.
+    pub gpu_dedicated: Option<u64>,
+    pub gpu_shared: Option<u64>,
     /// Bytes per second sent + received; `None` while not collected.
     pub net_per_sec: Option<u64>,
     pub start_time: u64,
@@ -149,6 +210,8 @@ impl<'a> Metrics<'a> {
             disk_read_per_sec: p.disk_read_per_sec,
             disk_write_per_sec: p.disk_write_per_sec,
             gpu_percent: p.gpu.as_ref().map(|g| g.util),
+            gpu_dedicated: p.gpu.as_ref().map(|g| g.dedicated),
+            gpu_shared: p.gpu.as_ref().map(|g| g.shared),
             net_per_sec: p.net.map(|n| n.total_per_sec()),
             start_time: p.start_time,
         }
@@ -167,6 +230,8 @@ pub struct Group {
     disk_read_per_sec: u64,
     disk_write_per_sec: u64,
     gpu_percent: Option<f32>,
+    gpu_dedicated: Option<u64>,
+    gpu_shared: Option<u64>,
     net_per_sec: Option<u64>,
     /// Earliest known start time of any member (0 = unknown).
     start_time: u64,
@@ -186,6 +251,8 @@ impl Group {
             disk_read_per_sec: 0,
             disk_write_per_sec: 0,
             gpu_percent: None,
+            gpu_dedicated: None,
+            gpu_shared: None,
             net_per_sec: None,
             start_time: 0,
             kind: ProcKind::Windows,
@@ -203,6 +270,8 @@ impl Group {
         self.disk_write_per_sec += p.disk_write_per_sec;
         if let Some(g) = &p.gpu {
             *self.gpu_percent.get_or_insert(0.0) += g.util;
+            *self.gpu_dedicated.get_or_insert(0) += g.dedicated;
+            *self.gpu_shared.get_or_insert(0) += g.shared;
         }
         if let Some(n) = p.net {
             *self.net_per_sec.get_or_insert(0) += n.total_per_sec();
@@ -226,6 +295,8 @@ impl Group {
             disk_read_per_sec: self.disk_read_per_sec,
             disk_write_per_sec: self.disk_write_per_sec,
             gpu_percent: self.gpu_percent.map(|g| g.min(100.0)),
+            gpu_dedicated: self.gpu_dedicated,
+            gpu_shared: self.gpu_shared,
             net_per_sec: self.net_per_sec,
             start_time: self.start_time,
         }

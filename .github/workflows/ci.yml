@@ -22,15 +22,20 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      # Also builds the optional profiler and the sysinfo backend.
+      - name: Clippy (all features)
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+
+      # "sysinfo" adds the NT-vs-sysinfo sample cost comparison.
       - name: Test
-        run: cargo test --locked
+        run: cargo test --features sysinfo --locked
 
       # Prints how long a raw MFT read of the runner's C: drive takes, the
       # per-sample cost of the native and sysinfo process backends, and what
       # the Performance page's hardware probes find on the runner, and what the
       # per-process network trace sees of its own loopback traffic (runner is elevated).
       - name: Timing and hardware probes
-        run: cargo test --locked -- --nocapture mft_scan_finds_fresh_files sample_cost_vs_sysinfo finds_the_system_disk lists_adapters_and_measures collector_runs gathers_on_this_machine traces_own_traffic_when_elevated
+        run: cargo test --features sysinfo --locked -- --nocapture mft_scan_finds_fresh_files sample_cost_vs_sysinfo finds_the_system_disk lists_adapters_and_measures collector_runs gathers_on_this_machine traces_own_traffic_when_elevated
 
   # Release numbers (Smart App Control blocks local release builds at times):
   # a 60 s headless run of the sampler + view builds (own CPU and memory) and a

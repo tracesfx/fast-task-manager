@@ -11,13 +11,15 @@
 //! costs nothing until the next snapshot or input.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, FontId, Layout, PointerButton, Pos2, Rect, RichText,
     Sense, Stroke, StrokeKind, Vec2,
 };
-use eframe::epaint::text::{LayoutJob, TextFormat, TextWrapping};
+use eframe::epaint::text::{Galley, LayoutJob, TextFormat, TextWrapping};
+use eframe::epaint::{mutex::Mutex, TextureAtlas};
 
 use crate::format;
 use crate::squarify::squarify;
@@ -39,23 +41,58 @@ const STILL: f32 = 0.5;
 /// A layout change animates only if some corner moves at least this far
 /// (px), or a tile enters or leaves; smaller changes snap.
 const MIN_MOVE: f32 = 3.0;
+/// The default color scale, cool to hot.
+pub const DEFAULT_GRADIENT: [[u8; 3]; 6] = [
+    [49, 84, 140],
+    [38, 128, 150],
+    [66, 150, 98],
+    [196, 176, 58],
+    [224, 122, 44],
+    [208, 52, 44],
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Metric {
     Memory,
     Cpu,
     Disk,
+    /// Busiest GPU engine; collected only while a GPU metric is in use.
+    Gpu,
+    /// Dedicated GPU memory.
+    GpuMemory,
 }
 
 impl Metric {
-    const ALL: [Metric; 3] = [Metric::Memory, Metric::Cpu, Metric::Disk];
+    pub const ALL: [Metric; 5] = [Metric::Memory, Metric::Cpu, Metric::Disk, Metric::Gpu, Metric::GpuMemory];
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Memory => "Memory",
             Self::Cpu => "CPU",
             Self::Disk => "Disk I/O",
+            Self::Gpu => "GPU",
+            Self::GpuMemory => "GPU memory",
         }
+    }
+
+    /// Stable id for the settings file.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Cpu => "cpu",
+            Self::Disk => "disk",
+            Self::Gpu => "gpu",
+            Self::GpuMemory => "gpu_memory",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.id() == id)
+    }
+
+    /// Needs per-process GPU data (`Demand::gpu`).
+    pub fn uses_gpu(self) -> bool {
+        matches!(self, Self::Gpu | Self::GpuMemory)
     }
 
     fn value(self, s: &Stats) -> f64 {
@@ -63,6 +100,8 @@ impl Metric {
             Self::Memory => s.working_set as f64,
             Self::Cpu => f64::from(s.cpu_percent),
             Self::Disk => (s.disk_read_per_sec + s.disk_write_per_sec) as f64,
+            Self::Gpu => f64::from(s.gpu_percent),
+            Self::GpuMemory => s.gpu_dedicated as f64,
         }
     }
 
@@ -72,6 +111,8 @@ impl Metric {
             Self::Memory => format::mem(s.working_set),
             Self::Cpu => format!("CPU {}%", format::cpu(s.cpu_percent)),
             Self::Disk => format!("Disk {}", format::rate(s.disk_read_per_sec + s.disk_write_per_sec)),
+            Self::Gpu => format!("GPU {}%", format::cpu(s.gpu_percent)),
+            Self::GpuMemory => format!("GPU {}", format::mem(s.gpu_dedicated)),
         }
     }
 
@@ -79,11 +120,10 @@ impl Metric {
     /// the busiest app changes. Ends of the scale are `legend()`.
     fn heat(self, s: &Stats) -> f32 {
         let h = match self {
-            Self::Cpu => (1.0 + f64::from(s.cpu_percent)).ln() / 51f64.ln(),
-            Self::Memory => {
-                let mb = (s.working_set as f64 / (1024.0 * 1024.0)).max(1.0);
-                (mb.log2() - 10f64.log2()) / (4096f64.log2() - 10f64.log2())
-            }
+            Self::Cpu => percent_heat(s.cpu_percent),
+            Self::Gpu => percent_heat(s.gpu_percent),
+            Self::Memory => mem_heat(s.working_set),
+            Self::GpuMemory => mem_heat(s.gpu_dedicated),
             Self::Disk => match self.value(s) {
                 b if b <= 0.0 => 0.0,
                 b => (b.log10() - 3.0) / 5.0,
@@ -94,8 +134,8 @@ impl Metric {
 
     fn legend(self) -> (&'static str, &'static str) {
         match self {
-            Self::Cpu => ("0%", "50%"),
-            Self::Memory => ("10 MB", "4 GB"),
+            Self::Cpu | Self::Gpu => ("0%", "50%"),
+            Self::Memory | Self::GpuMemory => ("10 MB", "4 GB"),
             Self::Disk => ("1 KB/s", "100 MB/s"),
         }
     }
@@ -108,6 +148,9 @@ struct Stats {
     private_bytes: u64,
     disk_read_per_sec: u64,
     disk_write_per_sec: u64,
+    gpu_percent: f32,
+    gpu_dedicated: u64,
+    gpu_shared: u64,
 }
 
 impl Stats {
@@ -117,6 +160,9 @@ impl Stats {
         self.private_bytes += o.private_bytes;
         self.disk_read_per_sec += o.disk_read_per_sec;
         self.disk_write_per_sec += o.disk_write_per_sec;
+        self.gpu_percent += o.gpu_percent;
+        self.gpu_dedicated += o.gpu_dedicated;
+        self.gpu_shared += o.gpu_shared;
     }
 }
 
@@ -128,6 +174,9 @@ impl From<&Metrics<'_>> for Stats {
             private_bytes: m.private_bytes,
             disk_read_per_sec: m.disk_read_per_sec,
             disk_write_per_sec: m.disk_write_per_sec,
+            gpu_percent: m.gpu_percent.unwrap_or(0.0),
+            gpu_dedicated: m.gpu_dedicated.unwrap_or(0),
+            gpu_shared: m.gpu_shared.unwrap_or(0),
         }
     }
 }
@@ -147,6 +196,20 @@ struct Tile {
     /// Processes this tile stands for.
     members: Vec<ProcKey>,
     stats: Stats,
+    /// The label: name, size value, color value. Set by `rebuild`.
+    lines: Vec<String>,
+    labels: Option<Labels>,
+}
+
+/// A tile's label lines laid out for one width and color. Reused across
+/// frames while those and egui's font atlas stay the same: egui replaces the
+/// atlas when the scale changes or it fills up, which moves every glyph.
+struct Labels {
+    width: f32,
+    color: Color32,
+    /// Keeps the address from being reused while it is compared.
+    atlas: Weak<Mutex<TextureAtlas>>,
+    galleys: Vec<Arc<Galley>>,
 }
 
 impl Tile {
@@ -181,6 +244,8 @@ impl Tile {
             detail: format!("{} smaller {noun}", lumped.len()),
             members,
             stats,
+            lines: Vec::new(),
+            labels: None,
         }
     }
 }
@@ -251,6 +316,10 @@ pub struct Treemap {
     /// Start of the running transition; `None` at rest.
     anim_start: Option<Instant>,
     built: Option<BuildKey>,
+    /// Color scale stops, cool to hot.
+    gradient: Vec<Color32>,
+    /// Selected tiles' rectangles, gathered while drawing (reused).
+    outlined: Vec<Rect>,
 }
 
 impl Default for Treemap {
@@ -267,6 +336,8 @@ impl Default for Treemap {
             order: Vec::new(),
             anim_start: None,
             built: None,
+            gradient: to_colors(&DEFAULT_GRADIENT),
+            outlined: Vec::new(),
         }
     }
 }
@@ -279,8 +350,23 @@ impl Treemap {
         self.data_gen += 1;
     }
 
+    pub fn set_metrics(&mut self, size: Metric, color: Metric) {
+        self.size_metric = size;
+        self.color_metric = color;
+    }
+
+    /// Whether either metric needs per-process GPU data.
+    pub fn uses_gpu(&self) -> bool {
+        self.size_metric.uses_gpu() || self.color_metric.uses_gpu()
+    }
+
+    pub fn set_gradient(&mut self, stops: &[[u8; 3]]) {
+        self.gradient = to_colors(stops);
+    }
+
     /// Draws the map. Returns the row the user clicked, if any.
     pub fn ui(&mut self, ui: &mut egui::Ui, procs: &[ProcessInfo], selected: Option<&RowId>) -> Option<RowId> {
+        profile_scope!("treemap");
         self.header(ui, procs);
         let size = ui.available_size().max(vec2(1.0, 1.0));
         let (response, painter) = ui.allocate_painter(size, Sense::click());
@@ -310,14 +396,15 @@ impl Treemap {
         let origin = area.min.to_vec2();
         let pointer = response.hover_pos();
         let mut hovered: Option<(usize, Rect)> = None;
-        let mut outlined = Vec::new();
+        let atlas = ui.fonts(|f| f.texture_atlas());
+        self.outlined.clear();
         for sprite in &self.sprites {
             let (rect, heat) = sprite.at(e);
             let rect = rect.translate(origin);
             if rect.width() < 1.0 || rect.height() < 1.0 {
                 continue;
             }
-            let mut fill = heat_color(heat);
+            let mut fill = heat_color(heat, &self.gradient);
             match sprite.tile {
                 None => fill = fill.gamma_multiply(1.0 - e),
                 Some(i) => {
@@ -325,17 +412,17 @@ impl Treemap {
                         hovered = Some((i, rect));
                     }
                     if selected.is_some_and(|s| self.tiles[i].is_selected(s)) {
-                        outlined.push(rect);
+                        self.outlined.push(rect);
                     }
                 }
             }
             // Shrinking by half a pixel leaves a 1 px gap between tiles.
             painter.rect_filled(rect.shrink(0.5), 2.0, fill);
             if let Some(i) = sprite.tile {
-                self.draw_labels(&painter, &self.tiles[i], rect, fill);
+                draw_labels(&painter, &mut self.tiles[i], rect, fill, &atlas);
             }
         }
-        for rect in outlined {
+        for &rect in &self.outlined {
             painter.rect_stroke(rect.shrink(0.5), 2.0, Stroke::new(1.0_f32, Color32::BLACK), StrokeKind::Inside);
             painter.rect_stroke(rect.shrink(1.5), 2.0, Stroke::new(2.0_f32, Color32::WHITE), StrokeKind::Inside);
         }
@@ -398,7 +485,7 @@ impl Treemap {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                legend(ui, self.color_metric);
+                legend(ui, self.color_metric, &self.gradient);
                 metric_combo(ui, "treemap_color", &mut self.color_metric);
                 ui.label("Color:");
                 ui.separator();
@@ -443,13 +530,17 @@ impl Treemap {
 
         let e = ease(self.progress());
         let prev_order = if fresh { &[][..] } else { &self.order[..] };
-        let tiles = arrange(
+        profile_scope!("treemap rebuild");
+        let mut tiles = arrange(
             self.collect_tiles(procs),
             self.size_metric,
             prev_order,
             size.x * size.y,
             self.drill.is_some(),
         );
+        for tile in &mut tiles {
+            tile.lines = self.label_lines(tile);
+        }
         let values: Vec<f32> = tiles.iter().map(|t| self.size_metric.value(&t.stats) as f32).collect();
         let bounds = Rect::from_min_size(Pos2::ZERO, size);
         let targets = squarify(&values, bounds);
@@ -548,6 +639,8 @@ impl Treemap {
                         detail: format!("PID {}", p.pid),
                         members: vec![ProcKey::of(p)],
                         stats: Stats::from(&Metrics::of(p)),
+                        lines: Vec::new(),
+                        labels: None,
                     }
                 })
                 .collect(),
@@ -562,46 +655,73 @@ impl Treemap {
                         detail: m.exe.map(|e| e.display().to_string()).unwrap_or_default(),
                         members: g.members.iter().map(|&i| ProcKey::of(&procs[i])).collect(),
                         stats: Stats::from(&m),
+                        lines: Vec::new(),
+                        labels: None,
                     }
                 })
                 .collect(),
         }
     }
 
-    /// Name, then the size value, then the color value, as many lines as fit.
-    fn draw_labels(&self, painter: &egui::Painter, tile: &Tile, rect: Rect, fill: Color32) {
-        let inner = rect.shrink2(vec2(5.0, 3.0));
-        if inner.width() < 28.0 || inner.height() < 13.0 {
-            return;
+    /// Name, then the size value, then the color value.
+    fn label_lines(&self, tile: &Tile) -> Vec<String> {
+        let mut lines = vec![tile.name.clone(), self.size_metric.format(&tile.stats)];
+        if self.color_metric != self.size_metric {
+            lines.push(self.color_metric.format(&tile.stats));
         }
-        let color = if luminance(fill) > 0.55 {
-            Color32::from_black_alpha(230)
-        } else {
-            Color32::WHITE
-        };
-        let lines = [
-            Some(tile.name.clone()),
-            Some(self.size_metric.format(&tile.stats)),
-            (self.color_metric != self.size_metric).then(|| self.color_metric.format(&tile.stats)),
-        ];
-        let mut y = inner.min.y;
-        for (k, text) in lines.into_iter().flatten().enumerate() {
-            let font = FontId::proportional(if k == 0 { 13.0 } else { 11.0 });
-            let mut job = LayoutJob::single_section(text, TextFormat::simple(font, color));
-            job.wrap = TextWrapping {
-                max_width: inner.width(),
-                max_rows: 1,
-                break_anywhere: true,
-                overflow_character: Some('…'),
-            };
-            let galley = painter.layout_job(job);
-            if y + galley.size().y > inner.max.y + 1.0 {
-                break;
-            }
-            let height = galley.size().y;
-            painter.galley(pos2(inner.min.x, y), galley, color);
-            y += height;
+        lines
+    }
+}
+
+/// Draws as many of the tile's label lines as fit, laying them out again
+/// only when the width, color or font atlas changed.
+fn draw_labels(painter: &egui::Painter, tile: &mut Tile, rect: Rect, fill: Color32, atlas: &Arc<Mutex<TextureAtlas>>) {
+    let inner = rect.shrink2(vec2(5.0, 3.0));
+    if inner.width() < 28.0 || inner.height() < 13.0 {
+        return;
+    }
+    let color = if luminance(fill) > 0.55 {
+        Color32::from_black_alpha(230)
+    } else {
+        Color32::WHITE
+    };
+    let fresh = tile.labels.as_ref().is_some_and(|l| {
+        l.width == inner.width() && l.color == color && Weak::as_ptr(&l.atlas) == Arc::as_ptr(atlas)
+    });
+    if !fresh {
+        let galleys = tile
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(k, text)| {
+                let font = FontId::proportional(if k == 0 { 13.0 } else { 11.0 });
+                let mut job = LayoutJob::single_section(text.clone(), TextFormat::simple(font, color));
+                job.wrap = TextWrapping {
+                    max_width: inner.width(),
+                    max_rows: 1,
+                    break_anywhere: true,
+                    overflow_character: Some('…'),
+                };
+                painter.layout_job(job)
+            })
+            .collect();
+        tile.labels = Some(Labels {
+            width: inner.width(),
+            color,
+            atlas: Arc::downgrade(atlas),
+            galleys,
+        });
+    }
+    let Some(labels) = &tile.labels else {
+        return;
+    };
+    let mut y = inner.min.y;
+    for galley in &labels.galleys {
+        if y + galley.size().y > inner.max.y + 1.0 {
+            break;
         }
+        painter.galley(pos2(inner.min.x, y), Arc::clone(galley), color);
+        y += galley.size().y;
     }
 }
 
@@ -679,29 +799,39 @@ fn ease(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
-/// Cool-to-hot gradient: blue, teal, green, yellow, orange, red.
-fn heat_color(heat: f32) -> Color32 {
-    const STOPS: [[u8; 3]; 6] = [
-        [49, 84, 140],
-        [38, 128, 150],
-        [66, 150, 98],
-        [196, 176, 58],
-        [224, 122, 44],
-        [208, 52, 44],
-    ];
-    let x = heat.clamp(0.0, 1.0) * (STOPS.len() - 1) as f32;
-    let i = (x as usize).min(STOPS.len() - 2);
-    let f = x - i as f32;
-    let (a, b) = (STOPS[i], STOPS[i + 1]);
-    let mix = |k: usize| (f32::from(a[k]) + (f32::from(b[k]) - f32::from(a[k])) * f).round() as u8;
-    Color32::from_rgb(mix(0), mix(1), mix(2))
+fn to_colors(stops: &[[u8; 3]]) -> Vec<Color32> {
+    stops.iter().map(|&[r, g, b]| Color32::from_rgb(r, g, b)).collect()
+}
+
+/// `heat` (0..=1) on the gradient through `stops`.
+fn heat_color(heat: f32, stops: &[Color32]) -> Color32 {
+    match stops {
+        [] => Color32::GRAY,
+        [only] => *only,
+        _ => {
+            let x = heat.clamp(0.0, 1.0) * (stops.len() - 1) as f32;
+            let i = (x as usize).min(stops.len() - 2);
+            stops[i].lerp_to_gamma(stops[i + 1], x - i as f32)
+        }
+    }
+}
+
+/// Log scale from 0% to 50%.
+fn percent_heat(percent: f32) -> f64 {
+    (1.0 + f64::from(percent)).ln() / 51f64.ln()
+}
+
+/// Log scale from 10 MB to 4 GB.
+fn mem_heat(bytes: u64) -> f64 {
+    let mb = (bytes as f64 / (1024.0 * 1024.0)).max(1.0);
+    (mb.log2() - 10f64.log2()) / (4096f64.log2() - 10f64.log2())
 }
 
 fn luminance(c: Color32) -> f32 {
     (0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b())) / 255.0
 }
 
-fn metric_combo(ui: &mut egui::Ui, id: &str, value: &mut Metric) {
+pub fn metric_combo(ui: &mut egui::Ui, id: &str, value: &mut Metric) {
     egui::ComboBox::from_id_salt(id)
         .selected_text(value.label())
         .show_ui(ui, |ui| {
@@ -712,20 +842,31 @@ fn metric_combo(ui: &mut egui::Ui, id: &str, value: &mut Metric) {
 }
 
 /// The color scale, low end on the left (added right to left).
-fn legend(ui: &mut egui::Ui, metric: Metric) {
-    const STEPS: usize = 16;
+fn legend(ui: &mut egui::Ui, metric: Metric, stops: &[Color32]) {
     let (lo, hi) = metric.legend();
     ui.label(RichText::new(format!("{hi}+")).small());
-    let (bar, response) = ui.allocate_exact_size(vec2(80.0, 10.0), Sense::hover());
+    gradient_bar(ui, stops, vec2(80.0, 10.0)).on_hover_ui(|ui| {
+        ui.label(format!("Color: {} (log scale)", metric.label()));
+    });
+    ui.label(RichText::new(lo).small());
+}
+
+/// Paints the color scale through `stops`, cool end on the left.
+pub fn gradient_preview(ui: &mut egui::Ui, stops: &[[u8; 3]], size: Vec2) -> egui::Response {
+    gradient_bar(ui, &to_colors(stops), size)
+}
+
+fn gradient_bar(ui: &mut egui::Ui, stops: &[Color32], size: Vec2) -> egui::Response {
+    const STEPS: usize = 32;
+    let (bar, response) = ui.allocate_exact_size(size, Sense::hover());
     let step = bar.width() / STEPS as f32;
     for k in 0..STEPS {
         let x = bar.min.x + k as f32 * step;
         let segment = Rect::from_min_max(pos2(x, bar.min.y), pos2(x + step + 0.5, bar.max.y));
         ui.painter()
-            .rect_filled(segment, 0.0, heat_color((k as f32 + 0.5) / STEPS as f32));
+            .rect_filled(segment, 0.0, heat_color((k as f32 + 0.5) / STEPS as f32, stops));
     }
-    response.on_hover_text(format!("Color: {} (log scale)", metric.label()));
-    ui.label(RichText::new(lo).small());
+    response
 }
 
 fn tooltip(ui: &mut egui::Ui, tile: &Tile) {
@@ -748,6 +889,11 @@ fn tooltip(ui: &mut egui::Ui, tile: &Tile) {
         row("Private", format::mem(s.private_bytes));
         row("Disk read", format::rate(s.disk_read_per_sec));
         row("Disk write", format::rate(s.disk_write_per_sec));
+        if s.gpu_percent > 0.0 || s.gpu_dedicated > 0 || s.gpu_shared > 0 {
+            row("GPU", format!("{}%", format::cpu(s.gpu_percent)));
+            row("GPU dedicated", format::mem(s.gpu_dedicated));
+            row("GPU shared", format::mem(s.gpu_shared));
+        }
     });
     if matches!(tile.key, TileKey::Group(_)) {
         ui.label(RichText::new("Double-click to show its processes").weak().small());
@@ -810,6 +956,8 @@ mod tests {
                 working_set: mem,
                 ..Default::default()
             },
+            lines: Vec::new(),
+            labels: None,
         }
     }
 

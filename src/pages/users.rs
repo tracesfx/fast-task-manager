@@ -104,13 +104,14 @@ impl UsersPage {
         self.dirty = false;
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context, snapshot: &Arc<Snapshot>) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, snapshot: &Arc<Snapshot>) {
+        let ctx = &ui.ctx().clone();
         self.snapshot = Arc::clone(snapshot);
         if self.dirty || self.built_seq != self.snapshot.seq {
             self.rebuild();
         }
         let mut request = None;
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show_inside(ui, |ui| {
             if self.snapshot.sessions.is_empty() {
                 ui.weak("Loading sessions…");
                 return;

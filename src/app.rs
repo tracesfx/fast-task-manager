@@ -1,16 +1,30 @@
-//! The window shell: menu bar and page tabs on top, the current page below,
-//! toasts in the bottom-right corner, and the Run new task dialog.
+//! The window shell: the menu bar and the totals bar (history graphs) on
+//! top, then a dock of panes (`layout::Pane`) the user can rearrange,
+//! resize, tab together, float and close; toasts in the bottom-right corner,
+//! the Settings window and the Run new task dialog.
 //!
-//! Only the visible page does work. Switching pages updates the sampler's
-//! `Demand` (so hidden pages cost no polling) and lets pages free their data.
+//! Only visible panes do work. After drawing the dock the shell works out
+//! which panes are visible (the active tab of each leaf), tells pages when
+//! they are shown and hidden (so they can load or free their data), and
+//! sends the sampler a new `Demand` when what they need changed.
+//!
+//! The UI never polls. It repaints only when egui receives input, when the
+//! sampler publishes a new snapshot, when an action finishes, when a toast
+//! is due to expire, or while a treemap transition is running.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use eframe::egui;
+use egui_dock::{DockArea, DockState, Node, TabViewer};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::columns::{self, Source};
+use crate::graphs;
+use crate::history::History;
+use crate::hotkey::{self, Hotkey};
+use crate::layout::{self, Pane, Preset};
 use crate::model::Snapshot;
 use crate::pages::app_history::AppHistoryPage;
 use crate::pages::details::DetailsPage;
@@ -20,12 +34,17 @@ use crate::pages::processes::ProcessesPage;
 use crate::pages::services::ServicesPage;
 use crate::pages::startup::StartupPage;
 use crate::pages::users::UsersPage;
-use crate::pages::{Nav, Page};
+use crate::pages::{top_apps, Nav};
 use crate::sampler::{Demand, SamplerHandle};
-use crate::settings::Settings;
+use crate::settings::{self, Appearance, Settings, TableColumn};
 use crate::shell;
-use crate::source::{NtSource, ProcessSource, SysinfoSource};
+use crate::format;
+use crate::source::{NtSource, ProcessSource};
 use crate::toasts::{Notifier, Toasts};
+use crate::treemap::Metric;
+
+const DEFAULT_SIZE: egui::Vec2 = egui::vec2(1200.0, 720.0);
+const COMPACT_SIZE: egui::Vec2 = egui::vec2(320.0, 300.0);
 
 struct RunDialog {
     command: String,
@@ -33,11 +52,30 @@ struct RunDialog {
     focus: bool,
 }
 
+/// Settings as last pushed to egui, the sampler, the window and the
+/// treemap; `None` until the first frame applies them.
+#[derive(Default)]
+struct Applied {
+    interval_ms: Option<u64>,
+    appearance: Option<Appearance>,
+    zoom: Option<f32>,
+    on_top: Option<bool>,
+    treemap: Option<(Metric, Metric)>,
+    gradient: Option<Vec<[u8; 3]>>,
+}
+
 pub struct TaskManagerApp {
     sampler: SamplerHandle,
     snapshot: Arc<Snapshot>,
+    history: Arc<Mutex<History>>,
     settings: Settings,
-    page: Page,
+    /// What was last written to disk (window size aside), to save on change.
+    saved: Settings,
+    applied: Applied,
+    show_settings: bool,
+    dock: DockState<Pane>,
+    /// Panes drawn last frame, for show/hide transitions.
+    visible: Vec<Pane>,
     demand: Demand,
     elevated: bool,
     processes: ProcessesPage,
@@ -50,6 +88,12 @@ pub struct TaskManagerApp {
     users: UsersPage,
     toasts: Toasts,
     run_dialog: Option<RunDialog>,
+    /// The main window, for the hotkey.
+    hwnd: Option<isize>,
+    hotkey: Option<Hotkey>,
+    /// Registering failed (another program or instance has it); not retried
+    /// until the setting is switched off and on.
+    hotkey_failed: bool,
     /// `FTM_FRAMES` repaint audit, if enabled.
     frames: Option<crate::frames::FrameLog>,
 }
@@ -58,63 +102,56 @@ impl TaskManagerApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         settings: Settings,
-        page: Page,
+        focus: Option<Pane>,
         elevated: bool,
         use_sysinfo: bool,
     ) -> Self {
         let ctx = cc.egui_ctx.clone();
         let toasts = Toasts::new(&ctx);
-        let details_columns = columns::from_ids(&settings.details_columns);
-        let shows = |s: Source| details_columns.iter().any(|&c| columns::def(c).source == s);
-        let columns_shown = ColumnsShown {
-            details_extras: shows(Source::Extras),
-            details_gpu: shows(Source::Gpu),
-            details_net: shows(Source::Net),
-            process_gpu: settings.process_gpu,
-            process_net: settings.process_network,
-        };
-        let demand = demand_for(page, columns_shown, elevated);
+        let mut dock = layout::load().unwrap_or_else(|| Preset::Default.dock());
+        if let Some(pane) = focus {
+            layout::open(&mut dock, pane);
+        }
+
         let repaint_ctx = ctx.clone();
-        let source: Box<dyn ProcessSource> = if use_sysinfo {
-            Box::new(SysinfoSource::new())
-        } else {
-            Box::new(NtSource::new())
-        };
+        let source = make_source(use_sysinfo, &toasts.notifier());
+        // Nothing is visible yet: the first frame works out the demand.
+        let demand = Demand::default();
         let sampler = SamplerHandle::spawn(
             source,
             Duration::from_millis(settings.interval_ms),
             demand,
             move || repaint_ctx.request_repaint(),
         );
-        let processes = ProcessesPage::new(
-            toasts.notifier(),
-            sampler.refresher(),
-            settings.show_treemap,
-            (settings.process_gpu, settings.process_network),
-            elevated,
-        );
-        let mut disk = DiskPage::new(toasts.notifier(), elevated);
-        let mut performance = PerformancePage::new();
+        let details_columns = columns::from_ids(&settings.details_columns);
+        let mut processes = ProcessesPage::new(toasts.notifier(), sampler.refresher(), elevated);
+        processes.set_view_settings(settings.view_mode, settings.sort);
+        let disk = DiskPage::new(toasts.notifier(), elevated);
         let details = DetailsPage::new(toasts.notifier(), sampler.refresher(), details_columns, elevated);
-        let mut services = ServicesPage::new(toasts.notifier(), sampler.refresher());
-        let mut startup = StartupPage::new(toasts.notifier(), elevated);
+        let services = ServicesPage::new(toasts.notifier(), sampler.refresher());
+        let startup = StartupPage::new(toasts.notifier(), elevated);
         let users = UsersPage::new(toasts.notifier(), sampler.refresher());
-        match page {
-            Page::Disk => disk.on_show(),
-            Page::Performance => performance.on_show(&ctx),
-            Page::Services => services.on_show(),
-            Page::Startup => startup.on_show(),
-            Page::Processes | Page::Details | Page::AppHistory | Page::Users => {}
-        }
+        let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
+            _ => None,
+        };
         Self {
             snapshot: sampler.latest(),
+            history: sampler.history(),
             sampler,
+            saved: settings.clone(),
+            applied: Applied {
+                interval_ms: Some(settings.interval_ms),
+                ..Applied::default()
+            },
             settings,
-            page,
+            show_settings: false,
+            dock,
+            visible: Vec::new(),
             demand,
             elevated,
             processes,
-            performance,
+            performance: PerformancePage::new(),
             details,
             services,
             disk,
@@ -123,64 +160,207 @@ impl TaskManagerApp {
             users,
             toasts,
             run_dialog: None,
+            hwnd,
+            hotkey: None,
+            hotkey_failed: false,
             frames: crate::frames::FrameLog::from_env(),
         }
     }
 
-    fn switch_to(&mut self, page: Page) {
-        if page == self.page {
+    /// Tells pages they were shown or hidden since the last frame.
+    fn update_visibility(&mut self, ctx: &egui::Context) {
+        let now = layout::visible(&self.dock);
+        if now == self.visible {
             return;
         }
-        match self.page {
-            Page::Disk => self.disk.on_hide(),
-            Page::Startup => self.startup.on_hide(),
-            Page::AppHistory => self.app_history.on_hide(),
-            _ => {}
+        for &pane in self.visible.iter().filter(|p| !now.contains(p)) {
+            match pane {
+                Pane::Disk => self.disk.on_hide(),
+                Pane::Startup => self.startup.on_hide(),
+                Pane::AppHistory => self.app_history.on_hide(),
+                _ => {}
+            }
         }
-        self.page = page;
-        match page {
-            Page::Disk => self.disk.on_show(),
-            Page::Performance => self.performance.on_show(&self.toasts.notifier().ctx().clone()),
-            Page::Services => self.services.on_show(),
-            Page::Startup => self.startup.on_show(),
-            Page::Processes | Page::Details | Page::AppHistory | Page::Users => {}
+        for &pane in now.iter().filter(|p| !self.visible.contains(p)) {
+            match pane {
+                Pane::Disk => self.disk.on_show(),
+                Pane::Performance => self.performance.on_show(ctx),
+                Pane::Services => self.services.on_show(),
+                Pane::Startup => self.startup.on_show(),
+                _ => {}
+            }
         }
-        self.update_demand();
+        self.visible = now;
+        // The newly shown pane draws its data on the next frame.
+        ctx.request_repaint();
     }
 
-    /// Sends the sampler what the visible page needs, if that changed.
+    /// Sends the sampler what the visible panes need, if that changed.
     fn update_demand(&mut self) {
-        let shown = ColumnsShown {
-            details_extras: self.details.wants(Source::Extras),
-            details_gpu: self.details.wants(Source::Gpu),
-            details_net: self.details.wants(Source::Net),
-            process_gpu: self.processes.show_gpu,
-            process_net: self.processes.show_network,
+        let v = |p: Pane| self.visible.contains(&p);
+        let columns = &self.settings.columns;
+        let table_net = v(Pane::Processes) && settings::is_visible(columns, TableColumn::Network);
+        let demand = Demand {
+            // The totals bar shows the process count and top apps; the
+            // Performance page uses the list for compressed memory, Users
+            // sums per-session usage.
+            processes: self.settings.totals_bar
+                || [Pane::Processes, Pane::Treemap, Pane::Performance, Pane::Details, Pane::Users, Pane::AppDetails, Pane::TopApps]
+                    .into_iter()
+                    .any(v),
+            extras: v(Pane::Details) && self.details.wants(Source::Extras),
+            gpu: (v(Pane::Details) && self.details.wants(Source::Gpu))
+                || self.processes.wants_gpu(columns, v(Pane::Processes), v(Pane::Treemap)),
+            // Starting a trace session needs admin; without it the column
+            // header offers a restart instead.
+            net: self.elevated && (table_net || (v(Pane::Details) && self.details.wants(Source::Net))),
+            performance: v(Pane::Performance),
+            // Service Host names, "Go to service(s)", and the Services page.
+            services: [Pane::Processes, Pane::Treemap, Pane::Details, Pane::Services, Pane::AppDetails]
+                .into_iter()
+                .any(v),
+            services_live: v(Pane::Services),
+            users: v(Pane::Users),
+            app_history: v(Pane::AppHistory),
         };
-        let demand = demand_for(self.page, shown, self.elevated);
         if demand != self.demand {
             self.demand = demand;
             self.sampler.set_demand(demand);
         }
     }
 
-    /// Follows a "Go to details / service(s)" request from a page.
+    /// Which pane gets the keyboard (Delete, Backspace, Ctrl+F): the one in
+    /// the focused leaf, else the first visible of the table panes.
+    fn keyboard_pane(&self) -> Option<Pane> {
+        let focused = self.dock.focused_leaf().and_then(|(surface, node)| {
+            match &self.dock.get_surface(surface)?.node_tree()?[node] {
+                Node::Leaf { tabs, active, .. } => tabs.get(active.0).copied(),
+                _ => None,
+            }
+        });
+        focused.or_else(|| {
+            [Pane::Processes, Pane::Details, Pane::Disk]
+                .into_iter()
+                .find(|p| self.visible.contains(p))
+        })
+    }
+
+    /// Follows a request from a pane.
     fn navigate(&mut self, nav: Nav) {
         match nav {
             Nav::Details(pid) => {
-                self.switch_to(Page::Details);
+                layout::open(&mut self.dock, Pane::Details);
                 self.snapshot = self.sampler.latest();
                 self.details.reveal(pid, &self.snapshot);
             }
             Nav::Services(pid) => {
-                self.switch_to(Page::Services);
+                layout::open(&mut self.dock, Pane::Services);
                 self.services.show_pid(pid);
+            }
+            Nav::AppDetails(key) => {
+                self.processes.detail = Some(key);
+                layout::open(&mut self.dock, Pane::AppDetails);
+            }
+            Nav::TogglePane(pane) => {
+                if self.dock.find_tab(&pane).is_some() {
+                    layout::close(&mut self.dock, pane);
+                } else {
+                    layout::open(&mut self.dock, pane);
+                }
             }
         }
     }
 
-    fn nav_bar(&mut self, ui: &mut egui::Ui) {
-        let mut switch = None;
+    /// Switches to `preset`'s layout. The compact one also shrinks the window
+    /// and keeps it on top; leaving it restores the window size.
+    fn apply_preset(&mut self, preset: Preset, ctx: &egui::Context) {
+        self.dock = preset.dock();
+        let compact = preset == Preset::Compact;
+        if compact && self.settings.compact_restore.is_none() {
+            let size = ctx
+                .input(|i| i.viewport().inner_rect)
+                .map_or(DEFAULT_SIZE, |r| r.size());
+            self.settings.compact_restore = Some(size.into());
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(COMPACT_SIZE));
+        } else if !compact {
+            if let Some(size) = self.settings.compact_restore.take() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.into()));
+            }
+        }
+        self.settings.totals_bar = !compact;
+        self.settings.always_on_top = compact;
+        layout::save(&self.dock);
+    }
+
+    /// Pushes settings that changed since the last call to egui, the
+    /// sampler, the window, the treemap and the hotkey. Returns whether
+    /// anything was applied that needs another frame to show.
+    fn apply_settings(&mut self, ctx: &egui::Context) -> bool {
+        let s = &mut self.settings;
+        let a = &mut self.applied;
+        let mut changed = false;
+
+        if a.interval_ms != Some(s.interval_ms) {
+            self.sampler.set_interval(Duration::from_millis(s.interval_ms));
+            a.interval_ms = Some(s.interval_ms);
+        }
+        if a.appearance.as_ref() != Some(&s.appearance) {
+            s.appearance.apply(ctx);
+            a.appearance = Some(s.appearance.clone());
+            changed = true;
+        }
+        // A changed setting wins; otherwise pick up Ctrl +/- zooming, which
+        // takes effect at the start of the next frame.
+        let zoom = ctx.zoom_factor();
+        if a.zoom != Some(s.ui_scale) {
+            ctx.set_zoom_factor(s.ui_scale);
+            a.zoom = Some(s.ui_scale);
+            changed = true;
+        } else if zoom != s.ui_scale {
+            s.ui_scale = zoom;
+            a.zoom = Some(zoom);
+        }
+        if a.on_top != Some(s.always_on_top) {
+            apply_always_on_top(ctx, s.always_on_top);
+            a.on_top = Some(s.always_on_top);
+        }
+        // Defaults: applied at startup and when edited in Settings; the
+        // treemap's own controls change only the current view.
+        let metrics = (s.treemap_size, s.treemap_color);
+        if a.treemap != Some(metrics) {
+            self.processes.treemap.set_metrics(metrics.0, metrics.1);
+            a.treemap = Some(metrics);
+            changed = true;
+        }
+        if a.gradient.as_ref() != Some(&s.gradient) {
+            self.processes.treemap.set_gradient(&s.gradient);
+            a.gradient = Some(s.gradient.clone());
+            changed = true;
+        }
+
+        if !s.hotkey {
+            self.hotkey = None;
+            self.hotkey_failed = false;
+        } else if self.hotkey.is_none() && !self.hotkey_failed {
+            let result = self
+                .hwnd
+                .ok_or_else(|| "No window handle for the global hotkey".to_owned())
+                .and_then(Hotkey::register);
+            match result {
+                Ok(hotkey) => self.hotkey = Some(hotkey),
+                Err(message) => {
+                    // Kept on in the settings: another instance may own it.
+                    self.hotkey_failed = true;
+                    self.toasts.notifier().error(message);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) -> Option<Preset> {
+        let mut preset = None;
         egui::menu::bar(ui, |ui| {
             ui.menu_button("File", |ui| {
                 if ui.button("Run new task…").clicked() {
@@ -192,7 +372,8 @@ impl TaskManagerApp {
                     ui.close_menu();
                 }
                 if !self.elevated && ui.button("Restart as administrator").clicked() {
-                    relaunch_elevated(&self.toasts.notifier(), self.page);
+                    let pane = self.keyboard_pane().unwrap_or(Pane::Processes);
+                    relaunch_elevated(&self.toasts.notifier(), pane);
                     ui.close_menu();
                 }
                 ui.separator();
@@ -200,28 +381,46 @@ impl TaskManagerApp {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
-            ui.menu_button("Options", |ui| {
-                if ui.checkbox(&mut self.settings.always_on_top, "Always on top").changed() {
-                    apply_always_on_top(ui.ctx(), self.settings.always_on_top);
-                    self.settings.save();
-                }
-                ui.menu_button("Default page", |ui| {
-                    for page in Page::ALL {
-                        if ui
-                            .radio_value(&mut self.settings.default_page, page, page.label())
-                            .clicked()
-                        {
-                            self.settings.save();
-                            ui.close_menu();
+            ui.menu_button("View", |ui| {
+                ui.weak("Panes (drag tabs to rearrange)");
+                for pane in Pane::ALL {
+                    let mut open = self.dock.find_tab(&pane).is_some();
+                    if ui.checkbox(&mut open, pane.title()).changed() {
+                        if open {
+                            layout::open(&mut self.dock, pane);
+                        } else {
+                            layout::close(&mut self.dock, pane);
                         }
                     }
-                });
-            });
-            ui.separator();
-            for page in Page::ALL {
-                if ui.selectable_label(self.page == page, page.label()).clicked() {
-                    switch = Some(page);
                 }
+                ui.separator();
+                ui.checkbox(&mut self.settings.totals_bar, "Totals bar");
+                ui.checkbox(&mut self.settings.always_on_top, "Always on top");
+                if let (Some(_), Some(hwnd)) = (&self.hotkey, self.hwnd) {
+                    ui.separator();
+                    if ui.button(format!("Hide window ({})", hotkey::LABEL)).clicked() {
+                        ui.close_menu();
+                        hotkey::hide(hwnd);
+                    }
+                }
+            });
+            ui.menu_button("Layout", |ui| {
+                for p in Preset::ALL {
+                    if ui.button(p.label()).on_hover_text(p.description()).clicked() {
+                        preset = Some(p);
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                if ui.button("Reset layout").clicked() {
+                    preset = Some(Preset::Default);
+                    ui.close_menu();
+                }
+                ui.separator();
+                ui.weak("Drag a tab onto another pane's edge to split,\nor out of the window to float it.");
+            });
+            if ui.button("Settings…").clicked() {
+                self.show_settings = !self.show_settings;
             }
             if self.elevated {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -229,9 +428,46 @@ impl TaskManagerApp {
                 });
             }
         });
-        if let Some(page) = switch {
-            self.switch_to(page);
-        }
+        preset
+    }
+
+    fn totals_bar(&mut self, ui: &mut egui::Ui, history: &History) {
+        let snap = &self.snapshot;
+        let sys = &snap.system;
+        ui.horizontal(|ui| {
+            graphs::totals(ui, history, sys.total_memory);
+            ui.separator();
+            ui.vertical(|ui| {
+                if sys.threads > 0 {
+                    ui.label(format!(
+                        "{} processes  ·  {} threads  ·  {} handles",
+                        format::count(snap.processes.len() as u64),
+                        format::count(u64::from(sys.threads)),
+                        format::count(u64::from(sys.handles))
+                    ));
+                } else {
+                    ui.label(format!("{} processes", snap.processes.len()));
+                }
+                if sys.commit_limit > 0 {
+                    ui.label(format!(
+                        "Committed {} / {}",
+                        format::bytes(sys.commit_total),
+                        format::bytes(sys.commit_limit)
+                    ))
+                    .on_hover_text(format!(
+                        "Cached {}  ·  Paged pool {}  ·  Non-paged pool {}",
+                        format::bytes(sys.cached),
+                        format::bytes(sys.paged_pool),
+                        format::bytes(sys.nonpaged_pool)
+                    ));
+                }
+                ui.weak(format!("sample took {:.1} ms", snap.sample_cost.as_secs_f64() * 1000.0));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                settings::interval_combo(ui, "interval", &mut self.settings.interval_ms);
+                ui.label("Refresh:");
+            });
+        });
     }
 
     fn run_dialog(&mut self, ctx: &egui::Context) {
@@ -287,6 +523,8 @@ impl TaskManagerApp {
         }
     }
 
+    /// Ctrl+Tab / Ctrl+Shift+Tab: the next / previous tab of the focused
+    /// pane group (or of the group holding the Processes pane).
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let (next, prev) = ctx.input_mut(|i| {
             let prev = i.consume_shortcut(&egui::KeyboardShortcut::new(
@@ -296,139 +534,212 @@ impl TaskManagerApp {
             let next = i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Tab));
             (next, prev)
         });
-        if next {
-            self.switch_to(self.page.next());
-        } else if prev {
-            self.switch_to(self.page.prev());
+        if !next && !prev {
+            return;
+        }
+        let leaf = self
+            .dock
+            .focused_leaf()
+            .or_else(|| self.dock.find_tab(&Pane::Processes).map(|(s, n, _)| (s, n)));
+        let Some((surface, node)) = leaf else { return };
+        let Some(tree) = self.dock.get_surface_mut(surface).and_then(|s| s.node_tree_mut()) else {
+            return;
+        };
+        if let Node::Leaf { tabs, active, .. } = &mut tree[node] {
+            let n = tabs.len().max(1);
+            active.0 = if next { (active.0 + 1) % n } else { (active.0 + n - 1) % n };
+        }
+    }
+
+    /// Saves settings that changed (the window size alone is saved on exit).
+    fn save_if_changed(&mut self) {
+        let mut current = self.settings.clone();
+        current.window_width = self.saved.window_width;
+        current.window_height = self.saved.window_height;
+        if current != self.saved {
+            self.settings.save();
+            self.saved = self.settings.clone();
+        }
+    }
+}
+
+/// Draws the panes of the dock.
+struct Panes<'a> {
+    app: &'a mut TaskManagerApp,
+    history: &'a History,
+    treemap_open: bool,
+    keys: Option<Pane>,
+    navs: Vec<Nav>,
+}
+
+impl TabViewer for Panes<'_> {
+    type Tab = Pane;
+
+    fn title(&mut self, pane: &mut Pane) -> egui::WidgetText {
+        pane.title().into()
+    }
+
+    fn id(&mut self, pane: &mut Pane) -> egui::Id {
+        egui::Id::new(("pane", *pane))
+    }
+
+    /// Tables, treemaps and pages fill their pane and scroll themselves.
+    fn scroll_bars(&self, pane: &Pane) -> [bool; 2] {
+        match pane {
+            Pane::AppDetails | Pane::TopApps => [false, true],
+            _ => [false, false],
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, pane: &mut Pane) {
+        profile_scope!("pane");
+        let app = &mut *self.app;
+        let snapshot = Arc::clone(&app.snapshot);
+        match *pane {
+            Pane::Processes => {
+                app.processes.keys = self.keys == Some(Pane::Processes);
+                app.processes
+                    .table_ui(ui, &mut app.settings.columns, self.history, self.treemap_open);
+            }
+            Pane::Treemap => app.processes.treemap_ui(ui),
+            Pane::AppDetails => app.processes.details_ui(ui, self.history),
+            Pane::TopApps => self.navs.extend(top_apps::ui(ui, &snapshot, self.history)),
+            Pane::Performance => app.performance.ui(ui, &snapshot),
+            Pane::Details => {
+                app.details.keys = self.keys == Some(Pane::Details);
+                app.details.ui(ui, &snapshot);
+                if std::mem::take(&mut app.details.columns_changed) {
+                    app.settings.details_columns = columns::to_ids(&app.details.columns);
+                }
+            }
+            Pane::Services => app.services.ui(ui, &snapshot),
+            Pane::Disk => {
+                app.disk.keys = self.keys == Some(Pane::Disk);
+                app.disk.ui(ui);
+            }
+            Pane::Startup => app.startup.ui(ui),
+            Pane::Users => app.users.ui(ui, &snapshot),
+            Pane::AppHistory => {
+                app.app_history.ui(ui, &snapshot);
+                if std::mem::take(&mut app.app_history.clear_requested) {
+                    app.sampler.clear_app_history();
+                    app.sampler.refresher().refresh_now();
+                }
+            }
         }
     }
 }
 
 impl eframe::App for TaskManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        profile_scope!("update");
         if let Some(log) = &mut self.frames {
-            log.frame(ctx, self.page.id());
+            let ids: Vec<&str> = self.visible.iter().map(|p| p.id()).collect();
+            log.frame(ctx, &ids.join("+"));
         }
         self.shortcuts(ctx);
-        egui::TopBottomPanel::top("nav").show(ctx, |ui| self.nav_bar(ui));
+        self.snapshot = self.sampler.latest();
 
-        match self.page {
-            Page::Processes => {
-                self.snapshot = self.sampler.latest();
-                let before = self.settings.interval_ms;
-                self.processes
-                    .ui(ctx, &self.snapshot, &mut self.settings.interval_ms);
-                if self.settings.interval_ms != before {
-                    self.sampler
-                        .set_interval(Duration::from_millis(self.settings.interval_ms));
-                    self.settings.save();
-                }
-                if (self.processes.show_gpu, self.processes.show_network)
-                    != (self.settings.process_gpu, self.settings.process_network)
-                {
-                    self.settings.process_gpu = self.processes.show_gpu;
-                    self.settings.process_network = self.processes.show_network;
-                    self.settings.save();
-                    self.update_demand();
-                }
-                if self.processes.show_treemap != self.settings.show_treemap {
-                    self.settings.show_treemap = self.processes.show_treemap;
-                    self.settings.save();
-                }
-            }
-            Page::Performance => {
-                self.snapshot = self.sampler.latest();
-                self.performance.ui(ctx, &self.snapshot);
-            }
-            Page::Details => {
-                self.snapshot = self.sampler.latest();
-                self.details.ui(ctx, &self.snapshot);
-                if std::mem::take(&mut self.details.columns_changed) {
-                    self.settings.details_columns = columns::to_ids(&self.details.columns);
-                    self.settings.save();
-                    self.update_demand();
-                }
-            }
-            Page::Services => {
-                self.snapshot = self.sampler.latest();
-                self.services.ui(ctx, &self.snapshot);
-            }
-            Page::Disk => self.disk.ui(ctx),
-            Page::Startup => self.startup.ui(ctx),
-            Page::Users => {
-                self.snapshot = self.sampler.latest();
-                self.users.ui(ctx, &self.snapshot);
-            }
-            Page::AppHistory => {
-                self.snapshot = self.sampler.latest();
-                self.app_history.ui(ctx, &self.snapshot);
-                if std::mem::take(&mut self.app_history.clear_requested) {
-                    self.sampler.clear_app_history();
-                    self.sampler.refresher().refresh_now();
-                }
-            }
+        // Held for this frame only; the sampler waits on it just to append.
+        let history = Arc::clone(&self.history);
+        let history = history.lock().unwrap();
+
+        let menu = egui::TopBottomPanel::top("menu").show(ctx, |ui| self.menu_bar(ui));
+        let preset = menu.inner;
+        let below_menu = ctx.screen_rect().with_min_y(menu.response.rect.max.y);
+        if self.settings.totals_bar {
+            egui::TopBottomPanel::top("totals").show(ctx, |ui| {
+                profile_scope!("totals bar");
+                ui.add_space(4.0);
+                self.totals_bar(ui, &history);
+                ui.add_space(4.0);
+            });
         }
-        let nav = self
-            .processes
-            .nav
-            .take()
-            .or(self.details.nav.take())
-            .or(self.services.nav.take())
-            .or(self.users.nav.take());
-        if let Some(nav) = nav {
+
+        // Pages shown by last frame's clicks or a "Go to" load before drawing.
+        self.update_visibility(ctx);
+
+        // Before any pane draws: the table, treemap and App details share it.
+        let snapshot = Arc::clone(&self.snapshot);
+        self.processes.refresh(&snapshot);
+
+        let keys = self.keyboard_pane();
+        let treemap_open = self.dock.find_tab(&Pane::Treemap).is_some();
+        let mut dock = std::mem::replace(&mut self.dock, DockState::new(Vec::new()));
+        let mut panes = Panes {
+            app: self,
+            history: &history,
+            treemap_open,
+            keys,
+            navs: Vec::new(),
+        };
+        {
+            profile_scope!("dock");
+            DockArea::new(&mut dock)
+                .show_add_buttons(false)
+                .show_leaf_collapse_buttons(false)
+                .show(ctx, &mut panes);
+        }
+        let mut navs = panes.navs;
+        self.dock = dock;
+        drop(history);
+
+        navs.extend(
+            [
+                self.processes.nav.take(),
+                self.details.nav.take(),
+                self.services.nav.take(),
+                self.users.nav.take(),
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        for nav in navs {
             self.navigate(nav);
             ctx.request_repaint();
         }
 
+        settings::window(ctx, below_menu, &mut self.show_settings, &mut self.settings, hotkey::LABEL);
+        if let Some(preset) = preset {
+            self.apply_preset(preset, ctx);
+        }
+
+        self.update_visibility(ctx);
+        self.update_demand();
+        if self.apply_settings(ctx) {
+            ctx.request_repaint();
+        }
         self.run_dialog(ctx);
         self.toasts.show(ctx);
 
+        (self.settings.view_mode, self.settings.sort) = self.processes.view_settings();
         // Remembered for the next start; saved on exit.
         if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
             self.settings.window_width = r.width();
             self.settings.window_height = r.height();
         }
+        self.save_if_changed();
     }
 }
 
 impl Drop for TaskManagerApp {
     fn drop(&mut self) {
         self.settings.save();
+        layout::save(&self.dock);
     }
 }
 
-/// Which on-demand columns are switched on, per page.
-#[derive(Clone, Copy)]
-struct ColumnsShown {
-    details_extras: bool,
-    details_gpu: bool,
-    details_net: bool,
-    process_gpu: bool,
-    process_net: bool,
-}
-
-fn demand_for(page: Page, shown: ColumnsShown, elevated: bool) -> Demand {
-    let (gpu, net) = match page {
-        Page::Processes => (shown.process_gpu, shown.process_net),
-        Page::Details => (shown.details_gpu, shown.details_net),
-        _ => (false, false),
-    };
-    Demand {
-        // The Performance page uses the process list for compressed memory.
-        // Users sums per-session usage from the process list.
-        processes: matches!(page, Page::Processes | Page::Performance | Page::Details | Page::Users),
-        extras: page == Page::Details && shown.details_extras,
-        gpu,
-        // Starting a trace session needs admin; without it the column
-        // header offers a restart instead.
-        net: net && elevated,
-        performance: page == Page::Performance,
-        // Service Host names, "Go to service(s)", and the Services page.
-        services: matches!(page, Page::Processes | Page::Details | Page::Services),
-        services_live: page == Page::Services,
-        users: page == Page::Users,
-        app_history: page == Page::AppHistory,
+/// The native backend, or sysinfo with `--sysinfo` when built with feature
+/// `sysinfo` (for comparisons).
+fn make_source(use_sysinfo: bool, notifier: &Notifier) -> Box<dyn ProcessSource> {
+    #[cfg(feature = "sysinfo")]
+    if use_sysinfo {
+        return Box::new(crate::source::SysinfoSource::new());
     }
+    if use_sysinfo {
+        notifier.error("--sysinfo needs a build with feature \"sysinfo\"; using the native backend.");
+    }
+    Box::new(NtSource::new())
 }
 
 pub fn apply_always_on_top(ctx: &egui::Context, on: bool) {
@@ -440,13 +751,14 @@ pub fn apply_always_on_top(ctx: &egui::Context, on: bool) {
     ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
 }
 
-/// Starts an elevated copy of the app on `page` (after the UAC prompt) and
-/// closes this one. Does nothing if the user declines.
-pub fn relaunch_elevated(notifier: &Notifier, page: Page) {
+/// Starts an elevated copy of the app (after the UAC prompt) and closes this
+/// one, which saves the layout first; the new one brings `pane` forward.
+/// Does nothing if the user declines.
+pub fn relaunch_elevated(notifier: &Notifier, pane: Pane) {
     let notifier = notifier.clone();
     thread::Builder::new()
         .name("relaunch".into())
-        .spawn(move || match shell::relaunch_elevated(&format!("--page {}", page.id())) {
+        .spawn(move || match shell::relaunch_elevated(&format!("--page {}", pane.id())) {
             Ok(()) => notifier.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
             Err(e) if e == "Cancelled." => {}
             Err(e) => notifier.error(format!("Could not restart as administrator: {e}")),

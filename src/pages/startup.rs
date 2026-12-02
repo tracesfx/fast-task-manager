@@ -97,7 +97,7 @@ impl StartupPage {
         self.loading = Some(rx);
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context) {
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
         if let Some(rx) = &self.loading {
             if let Ok((entries, bios)) = rx.try_recv() {
                 self.entries = entries;
@@ -106,7 +106,7 @@ impl StartupPage {
                 self.loaded = true;
             }
         }
-        egui::TopBottomPanel::top("startup_controls").show(ctx, |ui| {
+        egui::TopBottomPanel::top("startup_controls").show_inside(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 match self.bios_time {
@@ -128,7 +128,7 @@ impl StartupPage {
             ui.add_space(4.0);
         });
         let mut toggle = None;
-        egui::CentralPanel::default().show(ctx, |ui| toggle = self.table(ui));
+        egui::CentralPanel::default().show_inside(ui, |ui| toggle = self.table(ui));
         if let Some(e) = toggle {
             self.toggle(e);
         }

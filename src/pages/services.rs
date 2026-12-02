@@ -95,14 +95,14 @@ impl ServicesPage {
         self.selected = None;
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context, snapshot: &Arc<Snapshot>) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, snapshot: &Arc<Snapshot>) {
         if let Some(rx) = &self.details_rx {
             if let Ok(map) = rx.try_recv() {
                 self.details = map;
                 self.details_rx = None;
             }
         }
-        egui::TopBottomPanel::top("services_controls").show(ctx, |ui| {
+        egui::TopBottomPanel::top("services_controls").show_inside(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter by name or description").desired_width(300.0));
@@ -135,7 +135,7 @@ impl ServicesPage {
 
         let rows = self.rows(&snapshot.services);
         let mut action = None;
-        egui::CentralPanel::default().show(ctx, |ui| action = self.table(ui, &snapshot.services, &rows));
+        egui::CentralPanel::default().show_inside(ui, |ui| action = self.table(ui, &snapshot.services, &rows));
         if let Some((name, display, control)) = action {
             self.control(name, display, control);
         }

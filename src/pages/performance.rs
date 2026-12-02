@@ -68,7 +68,7 @@ impl PerformancePage {
         self.info_rx = Some(rx);
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
         if let Some(rx) = &self.info_rx {
             if let Ok(info) = rx.try_recv() {
                 self.info = Some(info);
@@ -84,11 +84,11 @@ impl PerformancePage {
             .resizable(true)
             .default_width(240.0)
             .width_range(180.0..=360.0)
-            .show(ctx, |ui| {
+            .show_inside(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.rail(ui, perf));
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show_inside(ui, |ui| {
             // Measured outside the scroll area, whose content height is unbounded.
             let avail = ui.available_height();
             egui::ScrollArea::vertical().show(ui, |ui| match self.selected.clone() {

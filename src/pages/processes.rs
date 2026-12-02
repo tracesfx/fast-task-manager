@@ -1,5 +1,7 @@
-//! The Processes page: system totals and view controls on top, then the
-//! live treemap, then the process table.
+//! The Processes panes: the process table (mode buttons, filter, table), the
+//! live treemap and App details. They share one view state, so a tile picked
+//! in the treemap selects and reveals its row, and the selected app shows in
+//! App details, whichever of them are open.
 //!
 //! It never polls. It repaints only when egui receives input, when the
 //! sampler publishes a new snapshot, when an action finishes, or while a
@@ -12,37 +14,26 @@ use egui_extras::{Column, TableBuilder, TableRow};
 
 use crate::actions::{self, Priority, ProcTarget, Request};
 use crate::format;
+use crate::graphs;
+use crate::history::History;
+use crate::layout::Pane;
 use crate::model::{NetTrace, Snapshot};
 use crate::pages::Nav;
 use crate::sampler::Refresher;
+use crate::settings::{self, ColumnSetting, TableColumn};
 use crate::toasts::Notifier;
 use crate::treemap::Treemap;
 use crate::view::{self, Metrics, ProcKey, Row, RowId, RowKind, Sort, SortColumn, View, ViewMode, ViewState};
 
-const INTERVALS_MS: [u64; 5] = [250, 500, 1000, 2000, 5000];
 const INDENT: f32 = 16.0;
-
-const COLUMNS: [(SortColumn, &str); 12] = [
-    (SortColumn::Name, "Name"),
-    (SortColumn::Pid, "PID"),
-    (SortColumn::ParentPid, "PPID"),
-    (SortColumn::Cpu, "CPU %"),
-    (SortColumn::WorkingSet, "Working set"),
-    (SortColumn::Private, "Private"),
-    (SortColumn::DiskRead, "Disk read"),
-    (SortColumn::DiskWrite, "Disk write"),
-    (SortColumn::Gpu, "GPU %"),
-    (SortColumn::Network, "Network"),
-    (SortColumn::Started, "Running for"),
-    (SortColumn::Path, "Path"),
-];
+const SPARKLINE_WIDTH: f32 = 90.0;
 
 /// Something the user did this frame, applied after the table is drawn.
 enum UiAction {
     Sort(SortColumn),
     Toggle(RowId),
     Select(RowId),
-    /// Selected in the treemap: also scroll the table to it.
+    /// Selected in the treemap or App details: also scroll the table to it.
     Reveal(RowId),
     Run(Request),
     Nav(Nav),
@@ -60,27 +51,25 @@ pub struct ProcessesPage {
     selected: Option<RowId>,
     /// Scroll the table to the selection on the next frame.
     scroll_to_selected: bool,
-    treemap: Treemap,
-    pub show_treemap: bool,
-    /// Optional columns; their data is only collected while shown.
-    pub show_gpu: bool,
-    pub show_network: bool,
+    pub treemap: Treemap,
+    /// Group key of the app shown in App details.
+    pub detail: Option<String>,
+    /// App details' processes (indices, busiest first) for (snapshot seq,
+    /// key), so group keys aren't recomputed every frame.
+    detail_members: Option<(u64, String, Vec<usize>)>,
     elevated: bool,
-    /// "Go to details / service(s)", for the shell to follow.
+    /// Cross-pane requests ("Go to details", toggle the treemap, ...), for
+    /// the shell to follow.
     pub nav: Option<Nav>,
+    /// Set by the shell: the table pane gets the keyboard (Delete, Ctrl+F).
+    pub keys: bool,
     notifier: Notifier,
     refresher: Refresher,
     ctx: egui::Context,
 }
 
 impl ProcessesPage {
-    pub fn new(
-        notifier: Notifier,
-        refresher: Refresher,
-        show_treemap: bool,
-        (show_gpu, show_network): (bool, bool),
-        elevated: bool,
-    ) -> Self {
+    pub fn new(notifier: Notifier, refresher: Refresher, elevated: bool) -> Self {
         Self {
             ctx: notifier.ctx().clone(),
             snapshot: Arc::default(),
@@ -91,26 +80,29 @@ impl ProcessesPage {
             selected: None,
             scroll_to_selected: false,
             treemap: Treemap::default(),
-            show_treemap,
-            show_gpu,
-            show_network,
+            detail: None,
+            detail_members: None,
             elevated,
             nav: None,
+            keys: true,
             notifier,
             refresher,
         }
     }
 
+    /// The table's mode and sort, for the settings file.
+    pub fn view_settings(&self) -> (ViewMode, Sort) {
+        (self.state.mode, self.state.sort)
+    }
+
+    pub fn set_view_settings(&mut self, mode: ViewMode, sort: Sort) {
+        self.state.mode = mode;
+        self.state.sort = sort;
+        self.view_dirty = true;
+    }
+
     fn run(&self, request: Request) {
-        let notifier = self.notifier.clone();
-        let refresher = self.refresher.clone();
-        actions::spawn(request, move |outcome| {
-            if let Some(outcome) = outcome {
-                notifier.notify(outcome);
-            }
-            refresher.refresh_now();
-            notifier.ctx().request_repaint();
-        });
+        crate::pages::run_action(request, &self.notifier, &self.refresher);
     }
 
     fn apply(&mut self, action: UiAction) {
@@ -132,17 +124,47 @@ impl ProcessesPage {
                 self.selected = Some(id);
                 self.view_dirty = true;
             }
-            UiAction::Select(id) => self.selected = Some(id),
+            // Clicking an app (not one of its processes) shows it in App details.
+            UiAction::Select(id) => {
+                self.follow_detail(&id);
+                self.selected = Some(id);
+            }
             UiAction::Reveal(id) => {
+                self.follow_detail(&id);
                 self.selected = Some(id);
                 self.scroll_to_selected = true;
             }
             UiAction::Run(request) => self.run(request),
             UiAction::Nav(nav) => self.nav = Some(nav),
-            UiAction::Elevate => crate::app::relaunch_elevated(&self.notifier, crate::pages::Page::Processes),
+            UiAction::Elevate => crate::app::relaunch_elevated(&self.notifier, Pane::Processes),
         }
         // Show the result now rather than on the next snapshot.
         self.ctx.request_repaint();
+    }
+
+    fn follow_detail(&mut self, id: &RowId) {
+        if let RowId::Group(key) = id {
+            self.detail = Some(key.clone());
+        }
+    }
+
+    /// Takes the latest snapshot and rebuilds the view (and the treemap's
+    /// groups) if it or the view settings changed. Call once per frame
+    /// before drawing any of the panes.
+    pub fn refresh(&mut self, snapshot: &Arc<Snapshot>) {
+        self.snapshot = Arc::clone(snapshot);
+        self.rebuild_view();
+    }
+
+    fn rebuild_view(&mut self) {
+        if self.view_dirty || self.view_seq != self.snapshot.seq {
+            profile_scope!("view rebuild");
+            self.view = self.state.build(&self.snapshot);
+            // Always, so the treemap's process indices match the snapshot.
+            self.treemap.set_groups(self.state.app_groups(&self.snapshot));
+            self.view_seq = self.snapshot.seq;
+            self.view_dirty = false;
+        }
     }
 
     /// Processes the selected row stands for, for the Delete key.
@@ -198,86 +220,14 @@ impl ProcessesPage {
             .position(|row| self.row_selected(row, &self.view.row_id(row, procs)))
     }
 
-    fn totals_panel(&mut self, ui: &mut egui::Ui, interval_ms: &mut u64) {
-        let snap = &self.snapshot;
-        let sys = &snap.system;
-
-        ui.horizontal(|ui| {
-            ui.strong(format!("CPU {:.1}%", sys.cpu_percent));
-            ui.separator();
-            let mem_frac = if sys.total_memory > 0 {
-                sys.used_memory as f32 / sys.total_memory as f32
-            } else {
-                0.0
-            };
-            ui.strong(format!(
-                "RAM {} / {} ({:.0}%)",
-                format::bytes(sys.used_memory),
-                format::bytes(sys.total_memory),
-                mem_frac * 100.0
-            ));
-            if sys.commit_limit > 0 {
-                ui.separator();
-                ui.label(format!(
-                    "Committed {} / {}",
-                    format::bytes(sys.commit_total),
-                    format::bytes(sys.commit_limit)
+    fn view_controls(&mut self, ui: &mut egui::Ui, treemap_open: bool) {
+        let focus_filter = self.keys
+            && ui.input_mut(|i| {
+                i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::F,
                 ))
-                .on_hover_text(format!(
-                    "Cached {}  ·  Paged pool {}  ·  Non-paged pool {}",
-                    format::bytes(sys.cached),
-                    format::bytes(sys.paged_pool),
-                    format::bytes(sys.nonpaged_pool)
-                ));
-            }
-            ui.separator();
-            if sys.threads > 0 {
-                ui.label(format!(
-                    "{} processes  ·  {} threads  ·  {} handles",
-                    format::count(snap.processes.len() as u64),
-                    format::count(u64::from(sys.threads)),
-                    format::count(u64::from(sys.handles))
-                ));
-            } else {
-                ui.label(format!("{} processes", snap.processes.len()));
-            }
-            ui.separator();
-            ui.label(format!(
-                "sample took {:.1} ms",
-                snap.sample_cost.as_secs_f64() * 1000.0
-            ));
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                egui::ComboBox::from_id_salt("interval")
-                    .selected_text(interval_label(*interval_ms))
-                    .show_ui(ui, |ui| {
-                        for ms in INTERVALS_MS {
-                            ui.selectable_value(interval_ms, ms, interval_label(ms));
-                        }
-                    });
-                ui.label("Refresh:");
             });
-        });
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for (i, pct) in sys.per_core_percent.iter().enumerate() {
-                ui.add(
-                    egui::ProgressBar::new(pct / 100.0)
-                        .desired_width(70.0)
-                        .text(format!("{i}: {pct:.0}%")),
-                );
-            }
-        });
-    }
-
-    fn view_controls(&mut self, ui: &mut egui::Ui) {
-        let focus_filter = ui.input_mut(|i| {
-            i.consume_shortcut(&egui::KeyboardShortcut::new(
-                egui::Modifiers::COMMAND,
-                egui::Key::F,
-            ))
-        });
 
         ui.horizontal(|ui| {
             for (mode, label) in [
@@ -313,32 +263,28 @@ impl ProcessesPage {
                 self.view_dirty = true;
             }
             ui.separator();
-            ui.toggle_value(&mut self.show_treemap, "Treemap");
+            if ui
+                .selectable_label(treemap_open, "Treemap")
+                .on_hover_text("Show or hide the Treemap pane")
+                .clicked()
+            {
+                self.nav = Some(Nav::TogglePane(Pane::Treemap));
+            }
         });
     }
 
-    /// The columns shown, in order.
-    fn columns(&self) -> Vec<(SortColumn, &'static str)> {
-        COLUMNS
-            .into_iter()
-            .filter(|(c, _)| match c {
-                SortColumn::Gpu => self.show_gpu,
-                SortColumn::Network => self.show_network,
-                _ => true,
-            })
-            .collect()
-    }
-
-    /// Right-click menu of the table header: the optional columns.
-    fn column_menu(&mut self, ui: &mut egui::Ui) {
-        let mut changed = ui.checkbox(&mut self.show_gpu, "GPU").changed();
-        changed |= ui
-            .checkbox(&mut self.show_network, "Network")
-            .on_hover_text("Per-process network traffic (needs administrator rights)")
-            .changed();
+    /// Right-click menu of the table header: which columns are shown.
+    fn column_menu(&mut self, ui: &mut egui::Ui, columns: &mut [ColumnSetting]) {
+        let mut changed = false;
+        for c in columns.iter_mut() {
+            changed |= settings::column_checkbox(ui, c).changed();
+        }
+        ui.separator();
+        ui.weak("Order: Settings → Processes table columns");
         if changed {
+            let shown = |column| settings::is_visible(columns, column);
             let sort = self.state.sort.column;
-            if (sort == SortColumn::Gpu && !self.show_gpu) || (sort == SortColumn::Network && !self.show_network) {
+            if TableColumn::ALL.iter().any(|&c| c.sort() == Some(sort) && !shown(c)) {
                 self.state.sort = Sort { column: SortColumn::Cpu, descending: true };
             }
             self.view_dirty = true;
@@ -362,68 +308,86 @@ impl ProcessesPage {
         button
     }
 
-    fn process_table(&mut self, ui: &mut egui::Ui, scroll_to: Option<usize>) -> Option<UiAction> {
+    fn process_table(
+        &mut self,
+        ui: &mut egui::Ui,
+        scroll_to: Option<usize>,
+        settings_columns: &mut [ColumnSetting],
+        history: &History,
+    ) -> Option<UiAction> {
+        profile_scope!("table");
         let row_height = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
         let mut action = None;
         let sort = self.state.sort;
-        let columns = self.columns();
+        // Only app rows have a CPU history.
+        let columns: Vec<TableColumn> = settings_columns
+            .iter()
+            .filter(|c| c.visible && (c.column != TableColumn::CpuHistory || self.state.mode == ViewMode::Apps))
+            .map(|c| c.column)
+            .collect();
 
-        let mut builder = TableBuilder::new(ui);
+        // Column widths are remembered per column set.
+        let mut builder = TableBuilder::new(ui).id_salt(("process_table", &columns));
         if let Some(row) = scroll_to {
             builder = builder.scroll_to_row(row, Some(egui::Align::Center));
         }
         builder = builder
-            .id_salt(("process_table", self.show_gpu, self.show_network))
             .striped(true)
             .resizable(true)
             .sense(egui::Sense::click())
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
-        for &(column, _) in &columns {
-            builder = builder.column(match column {
-                SortColumn::Name => Column::initial(260.0).at_least(80.0).clip(true),
-                SortColumn::Pid | SortColumn::ParentPid | SortColumn::Cpu | SortColumn::Gpu => {
-                    Column::initial(60.0).at_least(40.0)
-                }
-                SortColumn::Network => Column::initial(110.0).at_least(50.0).clip(true),
-                SortColumn::Path => Column::remainder().at_least(80.0).clip(true),
-                _ => Column::initial(90.0).at_least(50.0),
-            });
+        for (i, &c) in columns.iter().enumerate() {
+            builder = builder.column(column_spec(c, i + 1 == columns.len()));
         }
         builder
             .header(row_height + 2.0, |mut header| {
-                for &(column, label) in &columns {
+                for &c in &columns {
                     header.col(|ui| {
-                        let arrow = match (sort.column == column, sort.descending) {
-                            (true, true) => " ⏷",
-                            (true, false) => " ⏶",
-                            _ => "",
+                        let button = match c.sort() {
+                            None => ui.add(egui::Label::new(egui::RichText::new(c.label()).strong()).sense(egui::Sense::click())),
+                            Some(column) => {
+                                let arrow = match (sort.column == column, sort.descending) {
+                                    (true, true) => " ⏷",
+                                    (true, false) => " ⏶",
+                                    _ => "",
+                                };
+                                let label = format!("{}{arrow}", c.label());
+                                let button = if c == TableColumn::Network {
+                                    self.network_header(ui, label, &mut action)
+                                } else {
+                                    ui.add(egui::Button::new(egui::RichText::new(label).strong()).frame(false))
+                                };
+                                if button.clicked() {
+                                    action = Some(UiAction::Sort(column));
+                                }
+                                button
+                            }
                         };
-                        let label = format!("{label}{arrow}");
-                        let button = if column == SortColumn::Network {
-                            self.network_header(ui, label, &mut action)
-                        } else {
-                            ui.add(egui::Button::new(egui::RichText::new(label).strong()).frame(false))
-                        };
-                        if button.clicked() {
-                            action = Some(UiAction::Sort(column));
-                        }
                         button
-                            .on_hover_text("Right-click to add or remove the GPU and Network columns")
-                            .context_menu(|ui| self.column_menu(ui));
+                            .on_hover_text("Right-click to choose columns")
+                            .context_menu(|ui| self.column_menu(ui, settings_columns));
                     });
                 }
             })
             .body(|body| {
+                // Virtualized: only the rows in view are laid out.
                 body.rows(row_height, self.view.rows.len(), |mut table_row| {
                     let row = self.view.rows[table_row.index()];
-                    self.table_row(&mut table_row, &row, &mut action);
+                    self.table_row(&mut table_row, &row, &columns, history, &mut action);
                 });
             });
 
         action
     }
 
-    fn table_row(&self, table_row: &mut TableRow, row: &Row, action: &mut Option<UiAction>) {
+    fn table_row(
+        &self,
+        table_row: &mut TableRow,
+        row: &Row,
+        columns: &[TableColumn],
+        history: &History,
+        action: &mut Option<UiAction>,
+    ) {
         if let RowKind::Section(kind, count) = row.kind {
             table_row.col(|ui| {
                 ui.label(egui::RichText::new(format!("{} ({count})", kind.section_label())).strong());
@@ -458,75 +422,86 @@ impl ProcessesPage {
             },
         };
 
-        table_row.col(|ui| {
-            ui.add_space(f32::from(row.depth) * INDENT);
-            match row.expander {
-                Some(expanded) => {
-                    let icon = if expanded { "⏷" } else { "⏵" };
-                    if ui.add(egui::Button::new(icon).frame(false)).clicked() {
-                        *action = Some(UiAction::Toggle(id.clone()));
+        for &column in columns {
+            table_row.col(|ui| match column {
+                TableColumn::Name => {
+                    ui.add_space(f32::from(row.depth) * INDENT);
+                    match row.expander {
+                        Some(expanded) => {
+                            let icon = if expanded { "⏷" } else { "⏵" };
+                            if ui.add(egui::Button::new(icon).frame(false)).clicked() {
+                                *action = Some(UiAction::Toggle(id.clone()));
+                            }
+                        }
+                        None => ui.add_space(INDENT),
+                    }
+                    let label = if is_aggregate {
+                        format!("{} ({count})", m.name)
+                    } else {
+                        m.name.to_owned()
+                    };
+                    let mut text = egui::RichText::new(label);
+                    if row.context_only {
+                        text = text.weak();
+                    }
+                    ui.label(text);
+                    if single.is_some_and(|p| p.counters.suspended) {
+                        ui.weak("Suspended");
+                    } else if single.is_some_and(|p| p.efficiency) {
+                        ui.weak("🍃").on_hover_text("Efficiency mode");
                     }
                 }
-                None => ui.add_space(INDENT),
-            }
-            let label = if is_aggregate {
-                format!("{} ({count})", m.name)
-            } else {
-                m.name.to_owned()
-            };
-            let mut text = egui::RichText::new(label);
-            if row.context_only {
-                text = text.weak();
-            }
-            ui.label(text);
-            if single.is_some_and(|p| p.counters.suspended) {
-                ui.weak("Suspended");
-            } else if single.is_some_and(|p| p.efficiency) {
-                ui.weak("🍃").on_hover_text("Efficiency mode");
-            }
-        });
-        table_row.col(|ui| {
-            if !is_aggregate {
-                right(ui, m.pid.to_string());
-            }
-        });
-        table_row.col(|ui| {
-            if let (false, Some(ppid)) = (is_aggregate, m.parent_pid) {
-                right(ui, ppid.to_string());
-            }
-        });
-        table_row.col(|ui| right(ui, format::cpu(m.cpu_percent)));
-        table_row.col(|ui| right(ui, format::mem(m.working_set)));
-        table_row.col(|ui| right(ui, format::mem(m.private_bytes)));
-        table_row.col(|ui| right(ui, format::rate(m.disk_read_per_sec)));
-        table_row.col(|ui| right(ui, format::rate(m.disk_write_per_sec)));
-        if self.show_gpu {
-            table_row.col(|ui| {
-                if let Some(g) = m.gpu_percent {
-                    right(ui, format::cpu(g));
+                TableColumn::Pid => {
+                    if !is_aggregate {
+                        right(ui, m.pid.to_string());
+                    }
+                }
+                TableColumn::ParentPid => {
+                    if let (false, Some(ppid)) = (is_aggregate, m.parent_pid) {
+                        right(ui, ppid.to_string());
+                    }
+                }
+                TableColumn::Cpu => right(ui, format::cpu(m.cpu_percent)),
+                TableColumn::CpuHistory => {
+                    if let RowKind::Group(g) = row.kind {
+                        if let Some(h) = history.group(&self.view.groups[g].key) {
+                            let size = egui::vec2(ui.available_width(), ui.available_height() - 4.0);
+                            graphs::sparkline(ui, history, h, size);
+                        }
+                    }
+                }
+                TableColumn::WorkingSet => right(ui, format::mem(m.working_set)),
+                TableColumn::Private => right(ui, format::mem(m.private_bytes)),
+                TableColumn::DiskRead => right(ui, format::rate(m.disk_read_per_sec)),
+                TableColumn::DiskWrite => right(ui, format::rate(m.disk_write_per_sec)),
+                TableColumn::Gpu => {
+                    if let Some(g) = m.gpu_percent {
+                        right(ui, format::cpu(g));
+                    }
+                }
+                TableColumn::GpuMemory => {
+                    // Dedicated; shared GPU memory is in the treemap tooltip.
+                    if let Some(g) = m.gpu_dedicated {
+                        right(ui, format::mem(g));
+                    }
+                }
+                TableColumn::Network => {
+                    if let Some(n) = m.net_per_sec {
+                        right(ui, format::bits(n as f64 * 8.0));
+                    }
+                }
+                TableColumn::Started => {
+                    if m.start_time != 0 {
+                        right(ui, format::elapsed(self.snapshot.unix_time.saturating_sub(m.start_time)));
+                    }
+                }
+                TableColumn::Path => {
+                    if let Some(exe) = m.exe {
+                        ui.label(exe.display().to_string());
+                    }
                 }
             });
         }
-        if self.show_network {
-            table_row.col(|ui| {
-                if let Some(n) = m.net_per_sec {
-                    right(ui, format::bits(n as f64 * 8.0));
-                }
-            });
-        }
-        table_row.col(|ui| {
-            if m.start_time != 0 {
-                right(
-                    ui,
-                    format::elapsed(self.snapshot.unix_time.saturating_sub(m.start_time)),
-                );
-            }
-        });
-        table_row.col(|ui| {
-            if let Some(exe) = m.exe {
-                ui.label(exe.display().to_string());
-            }
-        });
 
         let mut response = table_row.response();
         if let Some(p) = single {
@@ -559,6 +534,15 @@ impl ProcessesPage {
             RowKind::Process(i) => vec![ProcTarget::of(&procs[i])],
             RowKind::Section(..) => Vec::new(),
         };
+        if !targets.is_empty() && ui.button("App details").on_hover_text("This app's last 5 minutes and its processes").clicked() {
+            let key = match row.kind {
+                RowKind::Group(g) => self.view.groups[g].key.clone(),
+                RowKind::Process(i) => view::group_key(&procs[i]),
+                RowKind::Section(..) => String::new(),
+            };
+            *action = Some(UiAction::Nav(Nav::AppDetails(key)));
+            ui.close_menu();
+        }
         let mut run = |ui: &mut egui::Ui, request: Request| {
             *action = Some(UiAction::Run(request));
             ui.close_menu();
@@ -634,61 +618,144 @@ impl ProcessesPage {
 }
 
 impl ProcessesPage {
-    /// Draws the page. `interval_ms` is the shared refresh setting; the
-    /// caller applies a change.
-    pub fn ui(&mut self, ctx: &egui::Context, snapshot: &Arc<Snapshot>, interval_ms: &mut u64) {
-        self.snapshot = Arc::clone(snapshot);
-
-        egui::TopBottomPanel::top("totals").show(ctx, |ui| {
-            ui.add_space(4.0);
-            self.totals_panel(ui, interval_ms);
-            ui.add_space(2.0);
-            self.view_controls(ui);
-            ui.add_space(4.0);
-        });
-
-        // Rebuild after the controls so filter/mode edits apply this frame.
-        if self.view_dirty || self.view_seq != self.snapshot.seq {
-            self.view = self.state.build(&self.snapshot);
-            // Always, so the treemap's process indices match the snapshot.
-            self.treemap.set_groups(self.state.app_groups(&self.snapshot));
-            self.view_seq = self.snapshot.seq;
-            self.view_dirty = false;
-        }
-
-        if self.show_treemap {
-            let max_height = (ctx.screen_rect().height() - 250.0).max(150.0);
-            let picked = egui::TopBottomPanel::top("treemap")
-                .resizable(true)
-                .default_height(300.0)
-                .height_range(120.0..=max_height)
-                .show(ctx, |ui| {
-                    self.treemap
-                        .ui(ui, &self.snapshot.processes, self.selected.as_ref())
-                })
-                .inner;
-            if let Some(id) = picked {
-                self.apply(UiAction::Reveal(id));
-            }
-        }
+    /// The Processes pane: view controls and the table. `columns` is the
+    /// shared column setting (the header menu edits it; the caller saves a
+    /// change). `treemap_open` lights the Treemap toggle.
+    pub fn table_ui(&mut self, ui: &mut egui::Ui, columns: &mut [ColumnSetting], history: &History, treemap_open: bool) {
+        ui.add_space(2.0);
+        self.view_controls(ui, treemap_open);
+        ui.add_space(2.0);
+        // Apply filter/mode edits this frame.
+        self.rebuild_view();
 
         let scroll_to = std::mem::take(&mut self.scroll_to_selected)
             .then(|| self.selected_row_index())
             .flatten();
-        let action = egui::CentralPanel::default()
-            .show(ctx, |ui| self.process_table(ui, scroll_to))
-            .inner;
-        if let Some(action) = action {
+        if let Some(action) = self.process_table(ui, scroll_to, columns, history) {
             self.apply(action);
         }
 
         // Delete ends the selection, unless a text field has focus.
-        if ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+        let ctx = ui.ctx();
+        if self.keys && ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
             let targets = self.selected_targets();
             if !targets.is_empty() {
                 self.run(Request::End(targets));
             }
         }
+    }
+
+    /// The Treemap pane.
+    pub fn treemap_ui(&mut self, ui: &mut egui::Ui) {
+        let snapshot = Arc::clone(&self.snapshot);
+        if let Some(id) = self.treemap.ui(ui, &snapshot.processes, self.selected.as_ref()) {
+            self.apply(UiAction::Reveal(id));
+        }
+    }
+
+    /// The App details pane: history graphs and the processes of the app
+    /// picked in the table, the treemap or Top apps.
+    pub fn details_ui(&mut self, ui: &mut egui::Ui, history: &History) {
+        profile_scope!("app details");
+        let Some(key) = self.detail.clone() else {
+            ui.add_space(8.0);
+            ui.weak("Click an app in the Processes table or the treemap to see its last 5 minutes and its processes.");
+            return;
+        };
+        let procs = &self.snapshot.processes;
+        let seq = self.snapshot.seq;
+        let cached = self.detail_members.as_ref().is_some_and(|(s, k, _)| *s == seq && *k == key);
+        if !cached {
+            let mut members: Vec<usize> = (0..procs.len())
+                .filter(|&i| procs[i].pid != 0 && view::group_key(&procs[i]) == key)
+                .collect();
+            members.sort_by(|&a, &b| {
+                procs[b]
+                    .cpu_percent
+                    .total_cmp(&procs[a].cpu_percent)
+                    .then(procs[a].pid.cmp(&procs[b].pid))
+            });
+            self.detail_members = Some((seq, key.clone(), members));
+        }
+        let members = match &self.detail_members {
+            Some((_, _, m)) => m.clone(),
+            None => Vec::new(),
+        };
+        let group_history = history.group(&key);
+        // Neither running nor remembered any more.
+        if members.is_empty() && group_history.is_none() && seq > 0 {
+            self.detail = None;
+            return;
+        }
+        let mut action = None;
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let name = members
+                .first()
+                .map(|&i| procs[i].display_name())
+                .or(group_history.map(|g| &*g.name))
+                .unwrap_or(&key);
+            ui.heading(name);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("✖").on_hover_text("Clear").clicked() {
+                    self.detail = None;
+                }
+            });
+        });
+        match members.first().and_then(|&i| procs[i].exe.as_ref()) {
+            Some(exe) => {
+                ui.add(egui::Label::new(egui::RichText::new(exe.display().to_string()).weak()).truncate());
+            }
+            None if members.is_empty() => {
+                ui.colored_label(ui.visuals().warn_fg_color, "Not running");
+            }
+            None => {}
+        }
+        ui.separator();
+
+        match group_history {
+            Some(g) => graphs::group_plots(ui, history, g),
+            None => {
+                ui.weak("No history yet");
+            }
+        }
+
+        ui.add_space(6.0);
+        let noun = if members.len() == 1 { "process" } else { "processes" };
+        ui.strong(format!("{} {noun}", members.len()));
+        egui::Grid::new("detail_procs")
+            .num_columns(4)
+            .striped(true)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                for label in ["Name", "PID", "CPU %", "Memory"] {
+                    ui.strong(label);
+                }
+                ui.end_row();
+                for &i in &members {
+                    let p = &procs[i];
+                    let id = RowId::Proc(ProcKey::of(p));
+                    let selected = self.selected.as_ref() == Some(&id);
+                    if ui.selectable_label(selected, &p.name).clicked() {
+                        action = Some(UiAction::Reveal(id));
+                    }
+                    ui.label(p.pid.to_string());
+                    ui.label(format::cpu(p.cpu_percent));
+                    ui.label(format::mem(p.working_set));
+                    ui.end_row();
+                }
+            });
+        if let Some(action) = action {
+            self.apply(action);
+        }
+    }
+
+    /// Whether the visible columns or the treemap need per-process GPU data.
+    pub fn wants_gpu(&self, columns: &[ColumnSetting], table_visible: bool, treemap_visible: bool) -> bool {
+        (table_visible
+            && (settings::is_visible(columns, TableColumn::Gpu) || settings::is_visible(columns, TableColumn::GpuMemory)))
+            || (treemap_visible && self.treemap.uses_gpu())
     }
 }
 
@@ -724,16 +791,33 @@ fn process_tooltip(ui: &mut egui::Ui, p: &crate::model::ProcessInfo) {
     });
 }
 
-fn right(ui: &mut egui::Ui, text: String) {
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.label(text);
-    });
+
+/// Width rules of a table column; the last one takes the remaining width.
+fn column_spec(column: TableColumn, last: bool) -> Column {
+    let (initial, min) = match column {
+        TableColumn::Name => (260.0, 80.0),
+        TableColumn::Pid | TableColumn::ParentPid | TableColumn::Cpu | TableColumn::Gpu => (60.0, 40.0),
+        TableColumn::CpuHistory => (SPARKLINE_WIDTH, 40.0),
+        TableColumn::Network => (110.0, 50.0),
+        TableColumn::Path => (300.0, 80.0),
+        _ => (90.0, 50.0),
+    };
+    let spec = if last { Column::remainder() } else { Column::initial(initial) };
+    spec.at_least(min).clip(true)
 }
 
-fn interval_label(ms: u64) -> String {
-    if ms < 1000 {
-        format!("{ms} ms")
-    } else {
-        format!("{} s", ms / 1000)
-    }
+/// Right-aligned text filling the cell. Painted directly: a right-to-left
+/// child layout would add a `Ui` (and its allocations) to every cell of every
+/// visible row, every frame.
+fn right(ui: &mut egui::Ui, text: String) {
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    let rect = egui::Align2::RIGHT_CENTER.align_size_within_rect(galley.size(), ui.max_rect());
+    let response = ui.allocate_rect(rect, egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), galley.text()));
+    ui.painter().galley(rect.min, galley, ui.visuals().text_color());
 }

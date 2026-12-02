@@ -24,6 +24,7 @@ use crate::perf::{PerfCollector, PerfData};
 use crate::source::extras::ExtrasCache;
 use crate::source::net_trace::{self, NetTracer};
 use crate::app_history::{app_key, AppHistory, HistoryView};
+use crate::history::{History, Sample};
 use crate::users::{self, UserSession};
 use crate::source::{ProcessSource, RawSample};
 
@@ -108,6 +109,9 @@ impl Refresher {
 
 pub struct SamplerHandle {
     latest: Arc<Mutex<Arc<Snapshot>>>,
+    /// The last 5 minutes, recorded here so nothing is missed between frames
+    /// or while the window is minimized.
+    history: Arc<Mutex<History>>,
     ctrl: Sender<Control>,
     thread: Option<JoinHandle<()>>,
 }
@@ -123,6 +127,8 @@ impl SamplerHandle {
         let latest = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
         let (ctrl, ctrl_rx) = mpsc::channel();
         let shared = Arc::clone(&latest);
+        let history = Arc::new(Mutex::new(History::default()));
+        let recorded = Arc::clone(&history);
 
         let thread = thread::Builder::new()
             .name("sampler".into())
@@ -149,6 +155,9 @@ impl SamplerHandle {
 
                     let started = Instant::now();
                     let snapshot = Arc::new(sampler.next_snapshot(demand, true));
+                    // Aggregated outside the lock; the UI holds it per frame.
+                    let point = Sample::of(&snapshot, demand.wants_processes());
+                    recorded.lock().unwrap().push(Instant::now(), point);
                     // Swap under the lock, drop the old snapshot outside it.
                     let old = std::mem::replace(&mut *shared.lock().unwrap(), snapshot);
                     drop(old);
@@ -175,6 +184,7 @@ impl SamplerHandle {
 
         Self {
             latest,
+            history,
             ctrl,
             thread: Some(thread),
         }
@@ -183,6 +193,11 @@ impl SamplerHandle {
     /// The most recently published snapshot. Cheap: one lock + `Arc` clone.
     pub fn latest(&self) -> Arc<Snapshot> {
         Arc::clone(&self.latest.lock().unwrap())
+    }
+
+    /// The 5-minute history; lock it once per frame at most.
+    pub fn history(&self) -> Arc<Mutex<History>> {
+        Arc::clone(&self.history)
     }
 
     /// Change the polling interval; takes effect immediately.
