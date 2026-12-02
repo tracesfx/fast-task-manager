@@ -5,9 +5,11 @@ mod actions;
 mod app;
 mod app_history;
 mod app_windows;
+mod bench;
 mod columns;
 mod disk;
 mod format;
+mod frames;
 mod model;
 mod pages;
 mod perf;
@@ -30,6 +32,11 @@ use pages::Page;
 use settings::Settings;
 
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(opts) = bench::Options::from_args(&args) {
+        bench::run(&opts);
+        return Ok(());
+    }
     let settings = Settings::load();
     let page = page_arg().unwrap_or(settings.default_page);
     // A/B switch: sample with the sysinfo crate instead of the native backend.

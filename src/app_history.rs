@@ -62,7 +62,10 @@ pub fn app_key(exe: Option<&std::path::Path>, name: &str) -> String {
 
 impl AppHistory {
     pub fn load() -> Self {
-        let path = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("FastTaskManager").join("app_history.tsv"));
+        // `FTM_NO_HISTORY` (set by `--bench`): count, but neither load nor save.
+        let path = std::env::var_os("APPDATA")
+            .filter(|_| std::env::var_os("FTM_NO_HISTORY").is_none())
+            .map(|a| PathBuf::from(a).join("FastTaskManager").join("app_history.tsv"));
         let text = path.as_ref().and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default();
         let (since, apps) = parse(&text);
         Self {

@@ -26,6 +26,13 @@ Goals: idle under ~1% CPU and ~50 MB RAM; the UI never blocks on polling.
   Windows code. `src/disk/{tree,ntfs,render}.rs`, `src/squarify.rs` and `src/format.rs`
   have no Win32 calls, so their tests can run on Linux via a scratch crate that
   `#[path]`-includes them.
+- Measuring: `fast-task-manager.exe --bench 60 [--bench-scan C:\] [--bench-out f.md]`
+  runs the sampler + view builds headless and reports own CPU (% of one core) and
+  memory as a Markdown table (no history is recorded: `FTM_NO_HISTORY`). The CI `bench`
+  job runs it on a release build and puts the table in the job summary.
+  `FTM_FRAMES=<file>` makes the GUI append frames/s and egui's repaint causes every
+  10 s (`src/frames.rs`) — use it to check the repaint invariant. `FTM_NO_HISTORY=1`
+  also keeps GUI measurement runs out of App history.
 - Formatting: the code is not rustfmt-clean and CI doesn't check it; don't reformat
   whole files.
 
@@ -179,6 +186,7 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
   `ProcessInfo::efficiency` (`source::eco_qos`) only for processes at Idle base priority.
   Shown in Status (Details), a 🍃 after the name (Processes), context menu toggles on both;
   the label notes that Windows 10 only gets the priority part.
+- `src/bench.rs` — `--bench` (see Build & environment). `src/frames.rs` — `FTM_FRAMES` audit.
 - `src/toasts.rs` — toast list + cloneable `Notifier` any thread can post through.
 - `src/squarify.rs` — the squarified layout both treemaps share.
 - `src/format.rs` — display formatting **and** the matching quantized sort keys.
@@ -188,11 +196,12 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
 - **Repaint only on demand.** The UI repaints on input, on `request_repaint()` from
   the sampler after a publish, after an action completes, via `request_repaint_after`
   while a toast is visible, or while a treemap transition runs (≤300 ms after a layout
-  change; skipped when no tile moves). The Disk page adds: a 100 ms
+  change, and only if a tile enters/leaves or a corner moves ≥ `MIN_MOVE` (3 px);
+  smaller moves and color changes snap). The Disk page adds: a 100 ms
   `request_repaint_after` only while a scan is running (progress line), and one repaint
   when the treemap worker finishes a raster. Never add continuous repaints/animations.
-  Verified before the treemap: idle = 2 frames per snapshot (egui always adds one
-  follow-up frame); not yet re-measured with it. To debug, log
+  Measured (release, Processes page, 1 s): 2 frames/s at rest (snapshot + egui's
+  follow-up frame); before `MIN_MOVE` it was 21/s (36% of a core). To debug, log
   `ctx.repaint_causes()` per frame.
 - **The view (and the treemap's groups) is rebuilt only** when `snapshot.seq` changes or `view_dirty` is set
   (sort/mode/filter/expand changes). Row indices in `View` are valid only for the
@@ -223,10 +232,12 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
 
 ## Status / known gaps
 
-- Release-mode CPU/RAM against the targets has **not been measured** (release build
-  blocked by Smart App Control). Debug build measured ~160 MB working set / ~90 MB
-  private; much is likely debug + OpenGL driver. If release is still over 50 MB,
-  try the wgpu/DX12 renderer or trimming eframe features.
+- Measured release (phase 7, 295 processes, 1 s): headless sampler + views 0.73% of one
+  core, 17 MB WS / 3 MB private. GUI idle on Processes 3–8% of one core, 155 MB WS /
+  88 MB private — the GL driver, not our heap. The 50 MB goal needs another renderer:
+  eframe `wgpu` with DX12 exited at startup here (and compiling the feature in doubled
+  glow's memory), so it was reverted; finding that error is the next step. Release
+  builds have been allowed by Smart App Control lately.
 - Disk columns come from Windows I/O counters, which include non-disk I/O.
 - Tree rows show each process's own values, not subtree totals.
 - No confirmation before ending processes (matches Task Manager).
@@ -252,4 +263,5 @@ free their data on hide. See `PLAN.md` for the phased roadmap.
   unit tests and real-data probes, but their UI hasn't been checked by eye yet. App
   history counts only while the app runs; running the app for measurements also
   rewrites `app_history.tsv`.
-- Next planned step: Phase 7, measurement and tuning (see `PLAN.md`).
+- All planned phases (0–7) are done; open items are the renderer/memory goal and the
+  unverified-on-a-real-machine notes above.

@@ -31,3 +31,27 @@ jobs:
       # per-process network trace sees of its own loopback traffic (runner is elevated).
       - name: Timing and hardware probes
         run: cargo test --locked -- --nocapture mft_scan_finds_fresh_files sample_cost_vs_sysinfo finds_the_system_disk lists_adapters_and_measures collector_runs gathers_on_this_machine traces_own_traffic_when_elevated
+
+  # Release numbers (Smart App Control blocks local release builds at times):
+  # a 60 s headless run of the sampler + view builds (own CPU and memory) and a
+  # timed MFT scan of C: (the runner is elevated), written to the job summary.
+  bench:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Benchmark
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'bench.md'
+          Start-Process -Wait -FilePath target\release\fast-task-manager.exe -ArgumentList '--bench','60','--bench-scan','C:\','--bench-out',$out
+          Get-Content $out
+          "## Release benchmark (windows-latest)" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Get-Content $out | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

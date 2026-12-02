@@ -36,6 +36,9 @@ const KEEP_FACTOR: f64 = 0.5;
 const REORDER_RATIO: f64 = 1.5;
 /// Corners moving less than this (px) don't need an animation.
 const STILL: f32 = 0.5;
+/// A layout change animates only if some corner moves at least this far
+/// (px), or a tile enters or leaves; smaller changes snap.
+const MIN_MOVE: f32 = 3.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Metric {
@@ -198,6 +201,12 @@ impl Sprite {
     fn at(&self, e: f32) -> (Rect, f32) {
         let rect = Rect::from_min_max(self.from.min.lerp(self.to.min, e), self.from.max.lerp(self.to.max, e));
         (rect, self.from_heat + (self.to_heat - self.from_heat) * e)
+    }
+
+    /// Leaving, entering (from a point), or a corner moving ≥ `MIN_MOVE`.
+    fn worth_animating(&self) -> bool {
+        let moved = (self.from.min - self.to.min).abs().max_elem().max((self.from.max - self.to.max).abs().max_elem());
+        self.tile.is_none() || moved >= MIN_MOVE
     }
 
     fn is_still(&self) -> bool {
@@ -501,6 +510,18 @@ impl Treemap {
         }
         drop(current);
 
+        // Every transition costs ~18 frames; at a 1 s interval, animating
+        // each snapshot's sub-pixel drift kept the UI at ~21 frames/s. Only
+        // animate what the eye can follow: a tile entering or leaving, or a
+        // corner moving at least `MIN_MOVE`. Anything else (including a
+        // color change) snaps.
+        if !sprites.iter().any(Sprite::worth_animating) {
+            sprites.retain(|s| s.tile.is_some());
+            for s in &mut sprites {
+                s.from = s.to;
+                s.from_heat = s.to_heat;
+            }
+        }
         self.anim_start = if sprites.iter().all(Sprite::is_still) {
             None
         } else {

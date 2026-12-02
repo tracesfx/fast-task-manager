@@ -139,7 +139,18 @@ Startup folder shortcuts are resolved by parsing the .lnk's LinkInfo (no COM).
 - **App history:** see open question 1 below.
 - **Efficiency mode:** toggle `ProcessPowerThrottling` (EcoQoS) plus Idle priority, and restore Normal when turned off. Available from Processes and Details with a leaf icon. On Windows 10 only the priority part takes effect, and the label says so.
 
-## Phase 7: Measurement and tuning
+## Phase 7: Measurement and tuning — done
+
+Results (this machine, 295 processes, 1 s interval, release):
+- Headless `--bench 60`: 0.73% of one core, 17 MB working set / 3 MB private; sample
+  5.2 ms, view + treemap groups 0.7 ms. Walk scan of C: (not elevated): 25 s, 584k entries.
+- GUI, Processes page idle: the frame audit showed 21 frames/s, 90% from treemap
+  transitions animating sub-pixel drift (36% of a core). With `MIN_MOVE` (animate only if
+  a tile enters/leaves or a corner moves ≥ 3 px): 2 frames/s at rest, 3–8% of a core.
+  Memory 155 MB working set / 88 MB private; nearly all of it is the GL driver.
+- wgpu/DX12 (eframe `wgpu` feature, `Backends::DX12`): exits at startup with an eframe
+  error on this machine, and merely compiling the feature in doubled glow's memory and
+  grew the exe 4.8 → 7.7 MB. Reverted; the 50 MB goal remains open.
 
 - **`--bench <seconds>` flag:** runs the sampler and view builds without a window. It reports its own CPU % (`GetProcessTimes`) and peak/private memory (`GetProcessMemoryInfo`).
 - **CI job:** release build, run `--bench 60` and a timed disk scan of C:, then print the numbers in the job summary. This gets real release numbers despite Smart App Control locally.

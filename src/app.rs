@@ -50,6 +50,8 @@ pub struct TaskManagerApp {
     users: UsersPage,
     toasts: Toasts,
     run_dialog: Option<RunDialog>,
+    /// `FTM_FRAMES` repaint audit, if enabled.
+    frames: Option<crate::frames::FrameLog>,
 }
 
 impl TaskManagerApp {
@@ -121,6 +123,7 @@ impl TaskManagerApp {
             users,
             toasts,
             run_dialog: None,
+            frames: crate::frames::FrameLog::from_env(),
         }
     }
 
@@ -303,6 +306,9 @@ impl TaskManagerApp {
 
 impl eframe::App for TaskManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(log) = &mut self.frames {
+            log.frame(ctx, self.page.id());
+        }
         self.shortcuts(ctx);
         egui::TopBottomPanel::top("nav").show(ctx, |ui| self.nav_bar(ui));
 
