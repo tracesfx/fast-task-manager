@@ -1,8 +1,8 @@
 // Hide the console window in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! Barebones Fast Task Manager: one window, three treemaps (RAM, GPU %, GPU
-//! memory), each including the unused space. Raw Win32 + GDI; it repaints
+//! Barebones Fast Task Manager: one window, three treemaps at once (RAM,
+//! GPU %, GPU memory), each including the unused space. Raw Win32 + GDI; it repaints
 //! only when new data arrives, the window changes, or the hovered tile does,
 //! and does no work at all while minimized.
 
@@ -20,24 +20,16 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use sys::{Gpu, GpuSample, Proc, Procs, Want};
+use sys::{Gpu, GpuSample, Proc, Procs};
 use treemap::{squarify, Rect as TRect};
 
 const TICK_MS: u32 = 2000;
 const TIMER_TICK: usize = 1;
 const TIMER_FIRST: usize = 2;
-const BAR_H: i32 = 28;
-const TABS: [&str; 3] = ["RAM", "GPU %", "GPU memory"];
-const TAB_W: i32 = 110;
+const HEADER: f64 = 24.0;
+const GAP: f64 = 4.0;
 /// Tiles that would be smaller than this many pixels are folded together.
 const MIN_TILE_PX: f64 = 900.0;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Ram,
-    GpuUtil,
-    GpuMem,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -54,17 +46,70 @@ struct Tile {
     rect: TRect,
 }
 
+struct Pane {
+    title: &'static str,
+    area: TRect,
+    tiles: Vec<Tile>,
+    summary: String,
+    note: String,
+    fmt: fn(f64) -> String,
+}
+
+impl Pane {
+    fn new(title: &'static str, fmt: fn(f64) -> String) -> Self {
+        Pane { title, area: TRect::default(), tiles: Vec::new(), summary: String::new(), note: String::new(), fmt }
+    }
+
+    fn push_groups(&mut self, groups: HashMap<String, f64>) {
+        for (label, value) in groups {
+            self.tiles.push(Tile { label, value, kind: Kind::Proc, rect: TRect::default() });
+        }
+    }
+
+    fn push_special(&mut self, kind: Kind, label: &str, value: f64) {
+        if value > 0.0 {
+            self.tiles.push(Tile { label: label.into(), value, kind, rect: TRect::default() });
+        }
+    }
+
+    /// Sorts, folds tiny tiles into one, and computes rectangles.
+    fn layout(&mut self) {
+        let a = TRect { y0: self.area.y0 + HEADER, ..self.area };
+        if a.w() <= 0.0 || a.h() <= 0.0 || self.tiles.is_empty() {
+            return;
+        }
+        self.tiles.retain(|t| t.kind != Kind::Small);
+        self.tiles.sort_by(|x, y| y.value.total_cmp(&x.value).then_with(|| x.label.cmp(&y.label)));
+        let total: f64 = self.tiles.iter().map(|t| t.value).sum();
+        let min_value = total * MIN_TILE_PX / (a.w() * a.h());
+        if let Some(i) = self.tiles.iter().position(|t| t.value < min_value) {
+            let rest = self.tiles.split_off(i);
+            if rest.len() == 1 {
+                self.tiles.extend(rest);
+            } else {
+                let value = rest.iter().map(|t| t.value).sum();
+                let label = format!("{} smaller", rest.len());
+                let at = self.tiles.iter().position(|t| t.value < value).unwrap_or(self.tiles.len());
+                self.tiles.insert(at, Tile { label, value, kind: Kind::Small, rect: TRect::default() });
+            }
+        }
+        let values: Vec<f64> = self.tiles.iter().map(|t| t.value).collect();
+        for (t, r) in self.tiles.iter_mut().zip(squarify(&values, a)) {
+            t.rect = r;
+        }
+    }
+}
+
 struct App {
-    mode: Mode,
+    panes: [Pane; 3],
     procs: Procs,
     list: Vec<Proc>,
     gpu: Option<Gpu>,
     sample: Option<GpuSample>,
-    tiles: Vec<Tile>,
-    /// Text for the right side of the bar ("Used x of y").
-    summary: String,
-    note: &'static str,
-    hover: Option<usize>,
+    /// A previous run died while starting the GPU sampler: leave it off.
+    gpu_disabled: bool,
+    guard_armed: bool,
+    hover: Option<(usize, usize)>,
     size: (i32, i32),
     font: HFONT,
     minimized: bool,
@@ -72,8 +117,13 @@ struct App {
 
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
 
+fn guard_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("ftm-gpu-guard")
+}
+
 fn main() {
     crash::install();
+    crash::trace_next(80); // breadcrumbs for the first GPU start
     unsafe {
         SetProcessDPIAware();
         let hinst = GetModuleHandleW(null());
@@ -93,14 +143,17 @@ fn main() {
         );
         APP.with(|a| {
             *a.borrow_mut() = Some(App {
-                mode: Mode::Ram,
+                panes: [
+                    Pane::new("RAM", bytes),
+                    Pane::new("GPU %", pct),
+                    Pane::new("GPU memory", bytes),
+                ],
                 procs: Procs::default(),
                 list: Vec::new(),
                 gpu: None,
                 sample: None,
-                tiles: Vec::new(),
-                summary: String::new(),
-                note: "",
+                gpu_disabled: guard_path().exists(),
+                guard_armed: false,
                 hover: None,
                 size: (0, 0),
                 font,
@@ -110,7 +163,7 @@ fn main() {
         let title = wide("Fast Task Manager");
         let hwnd = CreateWindowExW(
             0, class.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT, CW_USEDEFAULT, 1000, 680, null_mut(), null_mut(), hinst, null(),
+            CW_USEDEFAULT, CW_USEDEFAULT, 1100, 700, null_mut(), null_mut(), hinst, null(),
         );
         if hwnd.is_null() {
             return;
@@ -131,7 +184,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         match msg {
             WM_CREATE => {
                 SetTimer(hwnd, TIMER_TICK, TICK_MS, None);
-                app.refresh(hwnd, true);
+                app.refresh(hwnd);
                 Some(0)
             }
             WM_SIZE => {
@@ -142,12 +195,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     KillTimer(hwnd, TIMER_TICK);
                     KillTimer(hwnd, TIMER_FIRST);
                     app.gpu = None;
+                    app.sample = None;
                     SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
                 } else {
                     if app.minimized {
                         app.minimized = false;
                         SetTimer(hwnd, TIMER_TICK, TICK_MS, None);
-                        app.refresh(hwnd, true);
+                        app.refresh(hwnd);
                     }
                     app.layout();
                     InvalidateRect(hwnd, null(), 0);
@@ -158,44 +212,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if wp == TIMER_FIRST {
                     KillTimer(hwnd, TIMER_FIRST);
                 }
-                app.refresh(hwnd, false);
+                app.refresh(hwnd);
                 Some(0)
             }
             WM_MOUSEMOVE => {
-                let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
-                let hover = app.tiles.iter().position(|t| t.rect.contains(x as f64, y as f64));
+                let (x, y) = ((lp & 0xFFFF) as i16 as f64, ((lp >> 16) & 0xFFFF) as i16 as f64);
+                let hover = app.panes.iter().enumerate().find_map(|(p, pane)| {
+                    pane.tiles.iter().position(|t| t.rect.contains(x, y)).map(|t| (p, t))
+                });
                 if hover != app.hover {
+                    for (p, _) in app.hover.into_iter().chain(hover) {
+                        let a = app.panes[p].area;
+                        let r = RECT { left: a.x0 as i32, top: a.y0 as i32, right: a.x1 as i32, bottom: a.y1 as i32 };
+                        InvalidateRect(hwnd, &r, 0);
+                    }
                     app.hover = hover;
-                    let bar = RECT { left: 0, top: 0, right: app.size.0, bottom: BAR_H };
-                    InvalidateRect(hwnd, &bar, 0);
-                }
-                Some(0)
-            }
-            WM_LBUTTONDOWN => {
-                let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
-                if y < BAR_H && x < TAB_W * 3 {
-                    app.set_mode(hwnd, [Mode::Ram, Mode::GpuUtil, Mode::GpuMem][(x / TAB_W) as usize]);
                 }
                 Some(0)
             }
             WM_KEYDOWN => {
-                let next = match wp as u8 {
-                    b'1' => Some(Mode::Ram),
-                    b'2' => Some(Mode::GpuUtil),
-                    b'3' => Some(Mode::GpuMem),
-                    0x09 => Some(match app.mode {
-                        Mode::Ram => Mode::GpuUtil,
-                        Mode::GpuUtil => Mode::GpuMem,
-                        Mode::GpuMem => Mode::Ram,
-                    }),
-                    0x74 => {
-                        app.refresh(hwnd, true);
-                        None
-                    }
-                    _ => None,
-                };
-                if let Some(m) = next {
-                    app.set_mode(hwnd, m);
+                if wp == 0x74 {
+                    app.refresh(hwnd); // F5
                 }
                 Some(0)
             }
@@ -218,148 +255,112 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 impl App {
-    fn set_mode(&mut self, hwnd: HWND, mode: Mode) {
-        if mode == self.mode {
-            return;
-        }
-        crash::trace_next(60);
-        crash::trace("switch: start");
-        self.mode = mode;
-        self.gpu = None;
-        self.sample = None;
-        self.hover = None;
-        self.refresh(hwnd, true);
-    }
-
-    /// Reads fresh data and redraws. `restart` rebuilds the GPU query when a
-    /// GPU view needs one (its first reading is only a baseline, so the real
-    /// sample comes shortly after).
-    fn refresh(&mut self, hwnd: HWND, restart: bool) {
-        let want = match self.mode {
-            Mode::Ram => None,
-            Mode::GpuUtil => Some(Want::Util),
-            Mode::GpuMem => Some(Want::Memory),
-        };
+    /// Reads fresh data and redraws.
+    fn refresh(&mut self, hwnd: HWND) {
         crash::trace("refresh: read processes");
         self.procs.read(&mut self.list);
-        crash::trace("refresh: processes read");
-        match want {
-            None => self.gpu = None,
-            Some(w) => {
-                if self.gpu.is_none() || (restart && self.sample.is_none()) {
-                    crash::trace("refresh: Gpu::new");
-                    self.gpu = Some(Gpu::new(w));
-                    crash::trace("refresh: Gpu::new done");
-                    self.sample = None;
-                    unsafe { SetTimer(hwnd, TIMER_FIRST, 700, None) };
-                } else if let Some(g) = &mut self.gpu {
-                    crash::trace("refresh: sample");
-                    self.sample = Some(g.sample());
-                    crash::trace("refresh: sample done");
-                }
+        if !self.gpu_disabled {
+            if let Some(g) = &mut self.gpu {
+                crash::trace("refresh: gpu sample");
+                self.sample = Some(g.sample());
+            } else {
+                // Leave a marker until the first GPU frame has been drawn: if
+                // the GPU code kills the process, the next run skips it.
+                crash::trace("refresh: Gpu::new");
+                let _ = std::fs::write(guard_path(), b"");
+                self.guard_armed = true;
+                self.gpu = Some(Gpu::new());
+                // The first reading is only a baseline; the real one follows.
+                unsafe { SetTimer(hwnd, TIMER_FIRST, 700, None) };
             }
         }
         crash::trace("refresh: build");
         self.build();
-        crash::trace("refresh: layout");
         self.layout();
-        crash::trace("refresh: invalidate");
         unsafe { InvalidateRect(hwnd, null(), 0) };
     }
 
-    /// Builds the tile list (values only) for the current mode.
     fn build(&mut self) {
-        self.tiles.clear();
-        self.note = "";
-        self.summary.clear();
-        let mut by_name: HashMap<String, f64> = HashMap::new();
-        let mut add = |name: &str, v: f64| {
-            if v > 0.0 {
-                *by_name.entry(name.to_ascii_lowercase()).or_insert(0.0) += v;
+        let names = |f: &dyn Fn(&Proc) -> f64| -> HashMap<String, f64> {
+            let mut m: HashMap<String, f64> = HashMap::new();
+            for p in &self.list {
+                let v = f(p);
+                if v > 0.0 {
+                    *m.entry(p.name.to_ascii_lowercase()).or_insert(0.0) += v;
+                }
             }
+            m
         };
-        match self.mode {
-            Mode::Ram => {
-                let (total, avail) = sys::memory();
-                for p in &self.list {
-                    add(&p.name, p.private as f64);
-                }
-                let procs: f64 = by_name.values().sum();
-                let in_use = (total - avail.min(total)) as f64;
-                self.push_groups(by_name);
-                self.push_special(Kind::System, "System, shared and cache", in_use - procs);
-                self.push_special(Kind::Free, "Available", avail as f64);
-                self.summary = format!("{} used of {}", bytes(in_use), bytes(total as f64));
-            }
-            Mode::GpuUtil | Mode::GpuMem => {
-                let Some(s) = &self.sample else {
-                    self.note = if self.gpu.as_ref().is_some_and(|g| !g.available()) { "No GPU counters available" } else { "Sampling…" };
-                    return;
-                };
-                let (cap, used) = (s.total as f64, s.used);
-                for p in &self.list {
-                    add(&p.name, s.per_pid.get(&p.pid).copied().unwrap_or(0.0));
-                }
-                let procs: f64 = by_name.values().sum();
-                if self.mode == Mode::GpuUtil {
-                    // Busiest-engine figures can add up past 100.
-                    let total = procs.max(100.0);
-                    self.push_groups(by_name);
-                    self.push_special(Kind::Free, "Idle", total - procs);
-                    self.summary = format!("{} of {} busy", pct(procs), pct(total));
-                } else {
-                    let total = cap.max(used).max(procs);
-                    let in_use = used.max(procs);
-                    self.push_groups(by_name);
-                    self.push_special(Kind::System, "Other / system", used - procs);
-                    self.push_special(Kind::Free, "Free", total - in_use);
-                    self.summary = format!("{} of {} in use", bytes(in_use), bytes(total));
-                    if total <= 0.0 {
-                        self.note = "No GPU counters available";
-                    }
-                }
-            }
+        let ram = names(&|p| p.private as f64);
+        let (util, mem) = match &self.sample {
+            Some(s) => (
+                names(&|p| s.util.get(&p.pid).copied().unwrap_or(0.0)),
+                names(&|p| s.mem.get(&p.pid).copied().unwrap_or(0.0)),
+            ),
+            None => Default::default(),
+        };
+        for p in &mut self.panes {
+            p.tiles.clear();
+            p.summary.clear();
+            p.note.clear();
         }
-    }
 
-    fn push_groups(&mut self, groups: HashMap<String, f64>) {
-        for (label, value) in groups {
-            self.tiles.push(Tile { label, value, kind: Kind::Proc, rect: TRect::default() });
-        }
-    }
+        // RAM
+        let (total, avail) = sys::memory();
+        let procs: f64 = ram.values().sum();
+        let in_use = (total - avail.min(total)) as f64;
+        let pane = &mut self.panes[0];
+        pane.push_groups(ram);
+        pane.push_special(Kind::System, "System, shared and cache", in_use - procs);
+        pane.push_special(Kind::Free, "Available", avail as f64);
+        pane.summary = format!("{} used of {}", bytes(in_use), bytes(total as f64));
 
-    fn push_special(&mut self, kind: Kind, label: &str, value: f64) {
-        if value > 0.0 {
-            self.tiles.push(Tile { label: label.into(), value, kind, rect: TRect::default() });
-        }
-    }
-
-    /// Sorts, folds tiny tiles into one, and computes rectangles.
-    fn layout(&mut self) {
-        let (w, h) = (self.size.0 as f64, (self.size.1 - BAR_H) as f64);
-        if w <= 0.0 || h <= 0.0 || self.tiles.is_empty() {
+        // GPU
+        let note = if self.gpu_disabled {
+            Some("GPU disabled: it crashed last time. Delete ftm-gpu-guard in %TEMP% to retry.")
+        } else if self.sample.is_none() {
+            Some("Sampling…")
+        } else if !self.gpu.as_ref().is_some_and(|g| g.has_util() || g.has_mem()) {
+            Some("No GPU counters available")
+        } else {
+            None
+        };
+        if let Some(n) = note {
+            self.panes[1].note = n.into();
+            self.panes[2].note = n.into();
             return;
         }
-        self.tiles.retain(|t| t.kind != Kind::Small);
-        self.tiles.sort_by(|a, b| b.value.total_cmp(&a.value).then_with(|| a.label.cmp(&b.label)));
-        let total: f64 = self.tiles.iter().map(|t| t.value).sum();
-        let min_value = total * MIN_TILE_PX / (w * h);
-        let first_small = self.tiles.iter().position(|t| t.value < min_value);
-        if let Some(i) = first_small {
-            let rest = self.tiles.split_off(i);
-            if rest.len() == 1 {
-                self.tiles.extend(rest);
-            } else {
-                let value = rest.iter().map(|t| t.value).sum();
-                let label = format!("{} smaller", rest.len());
-                let at = self.tiles.iter().position(|t| t.value < value).unwrap_or(self.tiles.len());
-                self.tiles.insert(at, Tile { label, value, kind: Kind::Small, rect: TRect::default() });
-            }
+        let s = self.sample.as_ref().expect("checked above");
+        // Busiest-engine figures can add up past 100.
+        let busy: f64 = util.values().sum();
+        let pane = &mut self.panes[1];
+        let total = busy.max(100.0);
+        pane.push_groups(util);
+        pane.push_special(Kind::Free, "Idle", total - busy);
+        pane.summary = format!("{} of {} busy", pct(busy), pct(total));
+
+        let procs: f64 = mem.values().sum();
+        let total = (s.total as f64).max(s.used).max(procs);
+        let in_use = s.used.max(procs);
+        let pane = &mut self.panes[2];
+        pane.push_groups(mem);
+        pane.push_special(Kind::System, "Other / system", s.used - procs);
+        pane.push_special(Kind::Free, "Free", total - in_use);
+        pane.summary = format!("{} of {} in use", bytes(in_use), bytes(total));
+        if total <= 0.0 {
+            pane.note = "No GPU memory counters available".into();
         }
-        let values: Vec<f64> = self.tiles.iter().map(|t| t.value).collect();
-        let rects = squarify(&values, TRect { x0: 0.0, y0: BAR_H as f64, x1: w, y1: BAR_H as f64 + h });
-        for (t, r) in self.tiles.iter_mut().zip(rects) {
-            t.rect = r;
+    }
+
+    /// RAM on the left, GPU % over GPU memory on the right.
+    fn layout(&mut self) {
+        let (w, h) = (self.size.0 as f64, self.size.1 as f64);
+        let (mx, my) = (w / 2.0, h / 2.0);
+        self.panes[0].area = TRect { x0: 0.0, y0: 0.0, x1: mx - GAP / 2.0, y1: h };
+        self.panes[1].area = TRect { x0: mx + GAP / 2.0, y0: 0.0, x1: w, y1: my - GAP / 2.0 };
+        self.panes[2].area = TRect { x0: mx + GAP / 2.0, y0: my + GAP / 2.0, x1: w, y1: h };
+        for p in &mut self.panes {
+            p.layout();
         }
         self.hover = None;
     }
@@ -385,70 +386,69 @@ impl App {
             }
             EndPaint(hwnd, &ps);
         }
+        // The GPU data has been sampled, built and drawn without incident.
+        if self.guard_armed && self.sample.is_some() {
+            self.guard_armed = false;
+            let _ = std::fs::remove_file(guard_path());
+        }
     }
 
     unsafe fn draw(&self, dc: HDC, w: i32, h: i32) {
         fill(dc, RECT { left: 0, top: 0, right: w, bottom: h }, rgb(24, 24, 27));
-        // Tab bar.
-        fill(dc, RECT { left: 0, top: 0, right: w, bottom: BAR_H }, rgb(38, 38, 43));
-        let active = match self.mode {
-            Mode::Ram => 0,
-            Mode::GpuUtil => 1,
-            Mode::GpuMem => 2,
-        };
-        for (i, name) in TABS.iter().enumerate() {
-            let r = RECT { left: i as i32 * TAB_W, top: 0, right: (i as i32 + 1) * TAB_W, bottom: BAR_H };
-            if i == active {
-                fill(dc, r, rgb(70, 110, 190));
-            }
+        for (pi, pane) in self.panes.iter().enumerate() {
+            let a = pane.area;
+            let head = RECT { left: a.x0 as i32, top: a.y0 as i32, right: a.x1 as i32, bottom: (a.y0 + HEADER) as i32 };
+            fill(dc, head, rgb(38, 38, 43));
             SetTextColor(dc, rgb(240, 240, 240));
-            text(dc, name, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
-        // Hovered tile (or the summary) on the right of the tabs.
-        let fmt = if self.mode == Mode::GpuUtil { pct as fn(f64) -> String } else { bytes };
-        let info = match self.hover.and_then(|i| self.tiles.get(i)) {
-            Some(t) => format!("{}: {}", t.label, fmt(t.value)),
-            None => self.summary.clone(),
-        };
-        SetTextColor(dc, rgb(200, 200, 205));
-        text(dc, &info, RECT { left: TAB_W * 3 + 12, top: 0, right: w - 8, bottom: BAR_H }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-        if self.tiles.is_empty() {
-            SetTextColor(dc, rgb(160, 160, 165));
-            let note = if self.note.is_empty() { "Nothing to show" } else { self.note };
-            text(dc, note, RECT { left: 0, top: BAR_H, right: w, bottom: h }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            return;
-        }
-        for (i, t) in self.tiles.iter().enumerate() {
-            let r = RECT {
-                left: t.rect.x0.round() as i32 + 1,
-                top: t.rect.y0.round() as i32 + 1,
-                right: t.rect.x1.round() as i32,
-                bottom: t.rect.y1.round() as i32,
+            text(dc, pane.title, RECT { left: head.left + 8, ..head }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            let hovered = self.hover.filter(|&(p, _)| p == pi).and_then(|(_, t)| pane.tiles.get(t));
+            let info = match hovered {
+                Some(t) => format!("{}: {}", t.label, (pane.fmt)(t.value)),
+                None => pane.summary.clone(),
             };
-            if r.right <= r.left || r.bottom <= r.top {
+            SetTextColor(dc, rgb(200, 200, 205));
+            let info_rect = RECT { left: head.left + 90, right: head.right - 8, ..head };
+            text(dc, &info, info_rect, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+            if pane.tiles.is_empty() {
+                SetTextColor(dc, rgb(160, 160, 165));
+                let note = if pane.note.is_empty() { "Nothing to show" } else { &pane.note };
+                let body = RECT { top: head.bottom, ..head };
+                let body = RECT { bottom: a.y1 as i32, left: body.left + 8, right: body.right - 8, ..body };
+                text(dc, note, body, DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX);
                 continue;
             }
-            let color = match t.kind {
-                Kind::Free => rgb(16, 16, 18),
-                Kind::System => rgb(84, 86, 98),
-                Kind::Small => rgb(96, 78, 78),
-                Kind::Proc => hue_color(&t.label),
-            };
-            fill(dc, r, if self.hover == Some(i) { lighten(color) } else { color });
-            if t.kind == Kind::Free {
-                let brush = CreateSolidBrush(rgb(60, 60, 66));
-                FrameRect(dc, &r, brush);
-                DeleteObject(brush);
-            }
-            let (tw, th) = (r.right - r.left, r.bottom - r.top);
-            if tw >= 56 && th >= 20 {
-                SetTextColor(dc, if t.kind == Kind::Free { rgb(150, 150, 156) } else { rgb(245, 245, 245) });
-                let inner = RECT { left: r.left + 5, top: r.top + 3, right: r.right - 4, bottom: r.bottom - 2 };
-                text(dc, &t.label, inner, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                if th >= 40 {
-                    let line2 = RECT { top: inner.top + 17, ..inner };
-                    text(dc, &fmt(t.value), line2, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+            for (i, t) in pane.tiles.iter().enumerate() {
+                let r = RECT {
+                    left: t.rect.x0.round() as i32 + 1,
+                    top: t.rect.y0.round() as i32 + 1,
+                    right: t.rect.x1.round() as i32,
+                    bottom: t.rect.y1.round() as i32,
+                };
+                if r.right <= r.left || r.bottom <= r.top {
+                    continue;
+                }
+                let color = match t.kind {
+                    Kind::Free => rgb(16, 16, 18),
+                    Kind::System => rgb(84, 86, 98),
+                    Kind::Small => rgb(96, 78, 78),
+                    Kind::Proc => hue_color(&t.label),
+                };
+                fill(dc, r, if self.hover == Some((pi, i)) { lighten(color) } else { color });
+                if t.kind == Kind::Free {
+                    let brush = CreateSolidBrush(rgb(60, 60, 66));
+                    FrameRect(dc, &r, brush);
+                    DeleteObject(brush);
+                }
+                let (tw, th) = (r.right - r.left, r.bottom - r.top);
+                if tw >= 56 && th >= 20 {
+                    SetTextColor(dc, if t.kind == Kind::Free { rgb(150, 150, 156) } else { rgb(245, 245, 245) });
+                    let inner = RECT { left: r.left + 5, top: r.top + 3, right: r.right - 4, bottom: r.bottom - 2 };
+                    text(dc, &t.label, inner, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    if th >= 40 {
+                        let line2 = RECT { top: inner.top + 17, ..inner };
+                        text(dc, &(pane.fmt)(t.value), line2, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    }
                 }
             }
         }

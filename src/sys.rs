@@ -110,51 +110,43 @@ impl Procs {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Want {
-    Util,
-    Memory,
-}
-
 #[derive(Default)]
 pub struct GpuSample {
-    /// Per process: utilization % (busiest engine) or bytes.
-    pub per_pid: HashMap<u32, f64>,
-    /// `Memory` only: bytes in use on the adapters, and their capacity.
+    /// Per process: utilization % (busiest engine).
+    pub util: HashMap<u32, f64>,
+    /// Per process: bytes of GPU memory.
+    pub mem: HashMap<u32, f64>,
+    /// Bytes in use on the adapters, and their capacity.
     pub used: f64,
     pub total: u64,
 }
 
 pub struct Gpu {
-    want: Want,
     query: isize,
-    per_proc: isize,
-    adapter: isize,
+    engine: isize,
+    proc_mem: isize,
+    adapter_mem: isize,
     total: u64,
     buf: Vec<u64>,
 }
 
 impl Gpu {
-    pub fn new(want: Want) -> Self {
+    pub fn new() -> Self {
         crate::crash::trace("gpu: adapter_sizes");
         let (dedicated, shared) = adapter_sizes();
         crate::crash::trace("gpu: pdh open");
         // Integrated GPUs may have no dedicated memory at all.
         let use_shared = dedicated == 0;
-        let mut g = Gpu { want, query: 0, per_proc: 0, adapter: 0, total: if use_shared { shared } else { dedicated }, buf: Vec::new() };
+        let mut g = Gpu { query: 0, engine: 0, proc_mem: 0, adapter_mem: 0, total: if use_shared { shared } else { dedicated }, buf: Vec::new() };
         unsafe {
             if PdhOpenQueryW(ptr::null(), 0, &mut g.query) != 0 {
                 g.query = 0;
                 return g;
             }
-            match want {
-                Want::Util => g.per_proc = counter(g.query, r"\GPU Engine(*)\Utilization Percentage"),
-                Want::Memory => {
-                    let kind = if use_shared { "Shared" } else { "Dedicated" };
-                    g.per_proc = counter(g.query, &format!(r"\GPU Process Memory(*)\{kind} Usage"));
-                    g.adapter = counter(g.query, &format!(r"\GPU Adapter Memory(*)\{kind} Usage"));
-                }
-            }
+            let kind = if use_shared { "Shared" } else { "Dedicated" };
+            g.engine = counter(g.query, r"\GPU Engine(*)\Utilization Percentage");
+            g.proc_mem = counter(g.query, &format!(r"\GPU Process Memory(*)\{kind} Usage"));
+            g.adapter_mem = counter(g.query, &format!(r"\GPU Adapter Memory(*)\{kind} Usage"));
             crate::crash::trace("gpu: counters added, first collect");
             // Utilization is a rate: the first reading is only a baseline.
             PdhCollectQueryData(g.query);
@@ -163,8 +155,12 @@ impl Gpu {
         g
     }
 
-    pub fn available(&self) -> bool {
-        self.per_proc != 0
+    pub fn has_util(&self) -> bool {
+        self.engine != 0
+    }
+
+    pub fn has_mem(&self) -> bool {
+        self.proc_mem != 0
     }
 
     pub fn sample(&mut self) -> GpuSample {
@@ -172,20 +168,23 @@ impl Gpu {
         if self.query == 0 || unsafe { PdhCollectQueryData(self.query) } != 0 {
             return s;
         }
-        crate::crash::trace("gpu: read per-process");
-        let items = read(&mut self.buf, self.per_proc);
-        crate::crash::trace("gpu: per-process read");
-        for (name, v) in items {
-            let Some(pid) = pid_of(&name) else { continue };
-            let v = v.max(0.0);
-            let e = s.per_pid.entry(pid).or_insert(0.0);
-            match self.want {
+        crate::crash::trace("gpu: read engines");
+        for (name, v) in read(&mut self.buf, self.engine) {
+            if let Some(pid) = pid_of(&name) {
                 // Task Manager's per-process figure: the busiest engine.
-                Want::Util => *e = e.max(v.min(100.0)),
-                Want::Memory => *e += v,
+                let e = s.util.entry(pid).or_insert(0.0);
+                *e = e.max(v.clamp(0.0, 100.0));
             }
         }
-        s.used = read(&mut self.buf, self.adapter).iter().map(|(_, v)| *v).sum();
+        crate::crash::trace("gpu: read process memory");
+        for (name, v) in read(&mut self.buf, self.proc_mem) {
+            if let Some(pid) = pid_of(&name) {
+                *s.mem.entry(pid).or_insert(0.0) += v.max(0.0);
+            }
+        }
+        crate::crash::trace("gpu: read adapter memory");
+        s.used = read(&mut self.buf, self.adapter_mem).iter().map(|(_, v)| *v).sum();
+        crate::crash::trace("gpu: sampled");
         s
     }
 }
@@ -307,7 +306,7 @@ mod tests {
         assert!(v.iter().any(|x| x.pid == std::process::id()));
         let (total, avail) = memory();
         assert!(total > 0 && avail <= total);
-        let mut g = Gpu::new(Want::Util);
+        let mut g = Gpu::new();
         g.sample();
         g.sample(); // runners may have no GPU; only make sure nothing breaks
     }
