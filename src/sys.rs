@@ -136,7 +136,9 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new(want: Want) -> Self {
+        crate::crash::trace("gpu: adapter_sizes");
         let (dedicated, shared) = adapter_sizes();
+        crate::crash::trace("gpu: pdh open");
         // Integrated GPUs may have no dedicated memory at all.
         let use_shared = dedicated == 0;
         let mut g = Gpu { want, query: 0, per_proc: 0, adapter: 0, total: if use_shared { shared } else { dedicated }, buf: Vec::new() };
@@ -153,8 +155,10 @@ impl Gpu {
                     g.adapter = counter(g.query, &format!(r"\GPU Adapter Memory(*)\{kind} Usage"));
                 }
             }
+            crate::crash::trace("gpu: counters added, first collect");
             // Utilization is a rate: the first reading is only a baseline.
             PdhCollectQueryData(g.query);
+            crate::crash::trace("gpu: first collect done");
         }
         g
     }
@@ -168,7 +172,9 @@ impl Gpu {
         if self.query == 0 || unsafe { PdhCollectQueryData(self.query) } != 0 {
             return s;
         }
+        crate::crash::trace("gpu: read per-process");
         let items = read(&mut self.buf, self.per_proc);
+        crate::crash::trace("gpu: per-process read");
         for (name, v) in items {
             let Some(pid) = pid_of(&name) else { continue };
             let v = v.max(0.0);

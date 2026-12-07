@@ -222,6 +222,8 @@ impl App {
         if mode == self.mode {
             return;
         }
+        crash::trace_next(60);
+        crash::trace("switch: start");
         self.mode = mode;
         self.gpu = None;
         self.sample = None;
@@ -238,21 +240,30 @@ impl App {
             Mode::GpuUtil => Some(Want::Util),
             Mode::GpuMem => Some(Want::Memory),
         };
+        crash::trace("refresh: read processes");
         self.procs.read(&mut self.list);
+        crash::trace("refresh: processes read");
         match want {
             None => self.gpu = None,
             Some(w) => {
                 if self.gpu.is_none() || (restart && self.sample.is_none()) {
+                    crash::trace("refresh: Gpu::new");
                     self.gpu = Some(Gpu::new(w));
+                    crash::trace("refresh: Gpu::new done");
                     self.sample = None;
                     unsafe { SetTimer(hwnd, TIMER_FIRST, 700, None) };
                 } else if let Some(g) = &mut self.gpu {
+                    crash::trace("refresh: sample");
                     self.sample = Some(g.sample());
+                    crash::trace("refresh: sample done");
                 }
             }
         }
+        crash::trace("refresh: build");
         self.build();
+        crash::trace("refresh: layout");
         self.layout();
+        crash::trace("refresh: invalidate");
         unsafe { InvalidateRect(hwnd, null(), 0) };
     }
 
@@ -354,6 +365,7 @@ impl App {
     }
 
     fn paint(&mut self, hwnd: HWND) {
+        crash::trace("paint");
         unsafe {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
