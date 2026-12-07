@@ -1,56 +1,25 @@
-﻿[package]
+[package]
 name = "fast-task-manager"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "A fast, lightweight task manager for Windows"
+description = "Barebones treemap of RAM, GPU % and GPU memory for Windows"
 
+# Raw Win32 + GDI, no GUI framework: the only dependency is the bindings.
 [dependencies]
-eframe = "0.31"
-egui_extras = "0.31"
-# Kept for one release as an A/B fallback (`--sysinfo`); the native backend
-# (src/source/nt_source.rs) is the default. Only the process/CPU/memory module; no rayon thread pool ("multithread"),
-# no disks/networks/components/users.
-sysinfo = { version = "0.34", default-features = false, features = ["system"] }
-# Win32 APIs: process actions, elevation, shell operations, and the disk
-# scanner (raw volume reads, directory enumeration). Already in the dependency
-# tree via winit, so features only add bindings, not crates.
 windows-sys = { version = "0.59", features = [
     "Wdk_Graphics_Direct3D",
     "Wdk_System_SystemInformation",
-    "Wdk_System_Threading",
     "Win32_Foundation",
-    "Win32_Graphics_Dwm",
-    "Win32_NetworkManagement_IpHelper",
-    "Win32_NetworkManagement_Ndis",
-    "Win32_Networking_WinSock",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
-    "Win32_System_Com",
-    "Win32_System_Console",
-    "Win32_System_Diagnostics_Debug",
-    "Win32_System_Diagnostics_Etw",
+    "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
-    "Win32_System_Memory",
-    "Win32_System_IO",
-    "Win32_System_Ioctl",
-    "Win32_System_Kernel",
     "Win32_System_Performance",
-    "Win32_System_Power",
-    "Win32_System_ProcessStatus",
-    "Win32_System_Registry",
-    "Win32_System_RemoteDesktop",
-    "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
-    "Win32_System_Time",
-    "Win32_System_WindowsProgramming",
-    "Win32_UI_Shell",
-    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
