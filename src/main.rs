@@ -6,6 +6,7 @@
 //! only when new data arrives, the window changes, or the hovered tile does,
 //! and does no work at all while minimized.
 
+mod crash;
 mod sys;
 mod treemap;
 
@@ -72,6 +73,7 @@ struct App {
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
 
 fn main() {
+    crash::install();
     unsafe {
         SetProcessDPIAware();
         let hinst = GetModuleHandleW(null());
