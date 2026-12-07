@@ -5,8 +5,13 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
-use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    AddVectoredExceptionHandler, RtlLookupFunctionEntry, RtlVirtualUnwind, EXCEPTION_POINTERS,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+};
 
 const FATAL: [u32; 5] = [EXCEPTION_ACCESS_VIOLATION as u32, 0xC000_00FD, 0xC000_0374, 0xC000_0409, 0xC000_001D];
 
@@ -33,18 +38,40 @@ fn log(line: &str) {
     }
 }
 
+/// "module.dll+0xRVA" for an address.
+unsafe fn describe(addr: usize) -> String {
+    let mut h = std::ptr::null_mut();
+    if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, addr as *const u16, &mut h) == 0 {
+        return format!("{addr:#x}");
+    }
+    let mut buf = [0u16; 260];
+    let n = GetModuleFileNameW(h, buf.as_mut_ptr(), 260) as usize;
+    let path = String::from_utf16_lossy(&buf[..n]);
+    let name = path.rsplit('\\').next().unwrap_or("?");
+    format!("{name}+{:#x}", addr - h as usize)
+}
+
 unsafe extern "system" fn handler(p: *mut EXCEPTION_POINTERS) -> i32 {
     let rec = &*(*p).ExceptionRecord;
     if FATAL.contains(&(rec.ExceptionCode as u32)) {
-        let base = GetModuleHandleW(std::ptr::null()) as usize;
-        let addr = rec.ExceptionAddress as usize;
         log(&format!(
-            "exception {:#x} at {:#x} (exe offset {:#x}) info {:?}",
+            "exception {:#x} at {} info {:?}",
             rec.ExceptionCode as u32,
-            addr,
-            addr.wrapping_sub(base),
+            describe(rec.ExceptionAddress as usize),
             &rec.ExceptionInformation[..2]
         ));
+        // Walk the stack from the faulting context.
+        let mut ctx = *(*p).ContextRecord;
+        for i in 0..14 {
+            log(&format!("  #{i} {}", describe(ctx.Rip as usize)));
+            let mut base = 0u64;
+            let fe = RtlLookupFunctionEntry(ctx.Rip, &mut base, std::ptr::null_mut());
+            if fe.is_null() {
+                break;
+            }
+            let (mut data, mut frame) = (std::ptr::null_mut(), 0u64);
+            RtlVirtualUnwind(0, base, ctx.Rip, fe, &mut ctx, &mut data, &mut frame, std::ptr::null_mut());
+        }
     }
     0 // EXCEPTION_CONTINUE_SEARCH
 }
