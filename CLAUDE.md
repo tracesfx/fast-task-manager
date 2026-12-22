@@ -31,6 +31,10 @@ Goals: idle under ~1% CPU and ~50 MB RAM; the UI never blocks on polling.
 - Releases: push a `vX.Y.Z` tag matching `Cargo.toml`; `.github/workflows/release.yml`
   builds the Inno Setup installer (`installer/fast-task-manager.iss`) and a portable zip.
   Keep the installer's `AppId` unchanged so a new setup upgrades in place.
+- App icon: `assets/make_icon.py` (Pillow) draws `icon.ico` and `icon.png`. `build.rs`
+  embeds the .ico in the exe (`embed-resource`, needs the SDK's `rc.exe`; skipped without a
+  resource compiler, e.g. from Linux), the installer uses it too, and `main.rs` sets the
+  .png as the window icon.
 - Checks: `cargo clippy --all-targets` and `--all-features` (both clean), `cargo test
   --features sysinfo` (unit tests next to
   the code; `disk::tests` scans real folders, and `mft_scan_finds_fresh_files` reads the
@@ -100,7 +104,8 @@ leaving it restores the size (`compact_restore`). See `PLAN.md` for the phased r
   `IOCTL_STORAGE_GET_DEVICE_NUMBER`), `network.rs` (hardware adapters with a connector,
   not filters; `GetIfEntry2` per sample, `GetIfTable2` + `GetAdaptersAddresses` every
   30 samples), `gpu.rs` (PDH `GPU Engine` / `GPU Adapter Memory` wildcard counters,
-  names and sizes via D3DKMT; only exists while the page or a GPU column is visible;
+  names and sizes via D3DKMT; only exists while something shows GPU data: the page, the
+  totals bar's graphs (`Demand::gpu_totals`), a GPU column or treemap metric;
   with `Demand::gpu` it also gives each process its busiest engine's utilization and
   "GPU Process Memory" dedicated/shared bytes, whose counters are added to the PDH query
   only while wanted), `info.rs`
@@ -127,15 +132,18 @@ leaving it restores the size (`compact_restore`). See `PLAN.md` for the phased r
   "Service Host: X" label for svchost. Services (`Demand::services`) are re-listed every
   5th sample, every sample on the Services page (`services_live`).
 - `src/history.rs` — the last 5 min (`WINDOW`): system points (CPU, used RAM, physical
-  disk R/W from `perf.disks`, GPU % while the GPU counters run, top-5 apps by CPU) and
+  disk R/W from `perf.disks`, GPU % and `GpuMemory` while the GPU counters run, top-5 apps by CPU) and
   CPU + working set per app group (`view::group_key`). Recorded **on the sampler thread**
   after each publish (`Sample::of` outside the lock, `push` under it); group points only
   from samples that read the process list. Group series are indexed by sample number
   (timestamps live in the system series); gaps are zero-filled; groups unseen for 60 s
   are dropped. Shared as `Arc<Mutex<History>>`; the UI locks it once per frame. Not the
   same as `app_history` (long-term totals for the App history page).
-- `src/graphs.rs` — egui_plot graphs of `History`: the totals bar's small CPU/RAM/disk/GPU
-  plots (hovering CPU lists that moment's top apps), the Processes table's CPU history
+- `src/graphs.rs` — egui_plot graphs of `History`: the totals bar's small
+  CPU/RAM/disk/GPU/GPU memory plots (they share the bar's width and shorten their captions;
+  GPU ones with setting `gpu_graphs`, on by default, and only if there is a GPU; GPU memory
+  is dedicated, or dedicated + shared if no adapter has `OWN_VRAM`; hovering CPU lists that
+  moment's top apps), the Processes table's CPU history
   sparkline (Apps mode only; hand-painted mesh, one column per pixel), and App details'
   CPU/memory plots. x = seconds relative to the newest sample, so graphs change only on a
   snapshot; interactions are disabled.
@@ -159,7 +167,10 @@ leaving it restores the size (`compact_restore`). See `PLAN.md` for the phased r
   visible); color is a fixed log scale (not relative to the max) through the configurable
   gradient (Settings). Label galleys are cached per tile (invalidated by width, color, or
   a new egui font atlas, tracked by `Weak` pointer). Tiles below `MIN_TILE_AREA` px² go
-  into "Other" (with hysteresis). Layout order is stable: previous order, and a tile
+  into "Other" (with hysteresis). Setting `treemap_unused` (off by default) adds an unused
+  tile (free memory, idle CPU/GPU, free dedicated GPU memory, from `Capacity`): exactly its
+  share of the map, cut off the longer side before the apps are laid out; not for disk I/O,
+  while filtering, or when drilled in. Layout order is stable: previous order, and a tile
   only overtakes its predecessor when `REORDER_RATIO`× bigger. Double-click a group
   drills into its processes (breadcrumb / Backspace / mouse-back to return). Clicking
   a tile selects the `RowId` and scrolls the table to it.

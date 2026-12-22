@@ -13,6 +13,7 @@ AppName=Fast Task Manager
 AppVersion={#AppVersion}
 DefaultDirName={autopf}\Fast Task Manager
 DefaultGroupName=Fast Task Manager
+SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\fast-task-manager.exe
 OutputDir=..\dist
 OutputBaseFilename=fast-task-manager-{#AppVersion}-setup

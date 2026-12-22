@@ -76,6 +76,9 @@ fn main() -> eframe::Result {
         .with_title(title)
         .with_inner_size([settings.window_width, settings.window_height])
         .with_min_inner_size([280.0, 180.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(icon);
+    }
     if settings.always_on_top {
         viewport = viewport.with_always_on_top();
     }

@@ -79,7 +79,7 @@ pub fn run(opts: &Options) {
     };
 
     let (tx, rx) = mpsc::channel();
-    let demand = Demand { processes: true, services: true, ..Default::default() };
+    let demand = Demand { processes: true, services: true, gpu_totals: true, ..Default::default() };
     let sampler = SamplerHandle::spawn(NtSource::new(), INTERVAL, demand, move || {
         let _ = tx.send(());
     });

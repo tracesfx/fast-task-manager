@@ -22,7 +22,7 @@ use crate::pages::Nav;
 use crate::sampler::Refresher;
 use crate::settings::{self, ColumnSetting, TableColumn};
 use crate::toasts::Notifier;
-use crate::treemap::Treemap;
+use crate::treemap::{Capacity, Treemap};
 use crate::view::{self, Metrics, ProcKey, Row, RowId, RowKind, Sort, SortColumn, View, ViewMode, ViewState};
 
 const INDENT: f32 = 16.0;
@@ -161,7 +161,8 @@ impl ProcessesPage {
             profile_scope!("view rebuild");
             self.view = self.state.build(&self.snapshot);
             // Always, so the treemap's process indices match the snapshot.
-            self.treemap.set_groups(self.state.app_groups(&self.snapshot));
+            let capacity = self.state.filter.trim().is_empty().then(|| Capacity::of(&self.snapshot));
+            self.treemap.set_groups(self.state.app_groups(&self.snapshot), capacity);
             self.view_seq = self.snapshot.seq;
             self.view_dirty = false;
         }

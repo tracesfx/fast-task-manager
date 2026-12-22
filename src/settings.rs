@@ -270,8 +270,12 @@ pub struct Settings {
     /// Treemap metrics at startup.
     pub treemap_size: Metric,
     pub treemap_color: Metric,
+    /// Unused capacity (free memory, idle CPU, ...) as a treemap tile.
+    pub treemap_unused: bool,
     /// System graphs and totals above the panes.
     pub totals_bar: bool,
+    /// GPU use and GPU memory graphs in the totals bar.
+    pub gpu_graphs: bool,
     /// Global show/hide hotkey (`hotkey::LABEL`).
     pub hotkey: bool,
     /// Window size to return to when leaving the compact layout; set while
@@ -296,7 +300,9 @@ impl Default for Settings {
             gradient: DEFAULT_GRADIENT.to_vec(),
             treemap_size: Metric::Memory,
             treemap_color: Metric::Cpu,
+            treemap_unused: false,
             totals_bar: true,
+            gpu_graphs: true,
             hotkey: true,
             compact_restore: None,
             view_mode: ViewMode::Apps,
@@ -417,7 +423,9 @@ impl Settings {
                         s.sort = Sort { column, descending };
                     }
                 }
+                "treemap_unused" => s.treemap_unused = flag,
                 "totals_bar" => s.totals_bar = flag,
+                "gpu_graphs" => s.gpu_graphs = flag,
                 "hotkey" => s.hotkey = flag,
                 "compact_restore" => {
                     s.compact_restore = value
@@ -459,7 +467,7 @@ impl Settings {
         let mut text = format!(
             "always_on_top={}\ninterval_ms={}\nwindow_width={:.0}\nwindow_height={:.0}\ndetails_columns={}\n\
              process_columns={}\ntheme={}\naccent={}\nfont_scale={}\nui_scale={}\ngradient={}\n\
-             treemap_size={}\ntreemap_color={}\ntotals_bar={}\nhotkey={}\nview_mode={}\nsort={}{}\n",
+             treemap_size={}\ntreemap_color={}\ntreemap_unused={}\ntotals_bar={}\ngpu_graphs={}\nhotkey={}\nview_mode={}\nsort={}{}\n",
             flag(self.always_on_top),
             self.interval_ms,
             self.window_width,
@@ -473,7 +481,9 @@ impl Settings {
             gradient.join(","),
             self.treemap_size.id(),
             self.treemap_color.id(),
+            flag(self.treemap_unused),
             flag(self.totals_bar),
+            flag(self.gpu_graphs),
             flag(self.hotkey),
             self.view_mode.id(),
             if self.sort.descending { "-" } else { "" },
@@ -559,6 +569,8 @@ fn general(ui: &mut egui::Ui, s: &mut Settings, hotkey_label: &str) {
             ui.end_row();
         });
         ui.checkbox(&mut s.totals_bar, "Show totals bar");
+        ui.add_enabled(s.totals_bar, egui::Checkbox::new(&mut s.gpu_graphs, "GPU and GPU memory graphs in the totals bar"))
+            .on_hover_text("Reading the GPU counters costs a little extra CPU on every refresh");
         ui.checkbox(&mut s.always_on_top, "Always on top");
         ui.checkbox(&mut s.hotkey, format!("Show/hide with {hotkey_label} (global hotkey)"));
     });
@@ -650,6 +662,10 @@ fn treemap_settings(ui: &mut egui::Ui, s: &mut Settings) {
             });
             ui.end_row();
         });
+        ui.checkbox(&mut s.treemap_unused, "Show unused resources as a tile").on_hover_text(
+            "Free memory, idle CPU, idle GPU or free GPU memory, depending on the treemap's size metric.\n\
+             Not shown for disk I/O, while filtering, or inside an app.",
+        );
     });
 }
 
@@ -709,7 +725,9 @@ mod tests {
             gradient: vec![[0, 0, 0], [255, 128, 7]],
             treemap_size: Metric::Cpu,
             treemap_color: Metric::GpuMemory,
+            treemap_unused: true,
             totals_bar: false,
+            gpu_graphs: false,
             hotkey: false,
             compact_restore: Some([800.0, 600.0]),
             view_mode: ViewMode::Tree,

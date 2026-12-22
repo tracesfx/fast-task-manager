@@ -6,6 +6,10 @@
 //! apps stay roughly where they were. Tiles too small to read are lumped into
 //! one "Other" tile.
 //!
+//! Optionally one more tile shows the part of the resource nothing uses
+//! (free memory, idle CPU, ...). It is cut off the map first, at exactly its
+//! share of the whole, and the apps are laid out in the rest.
+//!
 //! Tiles animate from where they were drawn to their new target over `ANIM`.
 //! Repaints are requested only while that transition runs; at rest the map
 //! costs nothing until the next snapshot or input.
@@ -23,7 +27,7 @@ use eframe::epaint::{mutex::Mutex, TextureAtlas};
 
 use crate::format;
 use crate::squarify::squarify;
-use crate::model::ProcessInfo;
+use crate::model::{ProcessInfo, Snapshot};
 use crate::view::{Group, Metrics, ProcKey, RowId};
 
 const ANIM: Duration = Duration::from_millis(300);
@@ -132,6 +136,31 @@ impl Metric {
         h.clamp(0.0, 1.0) as f32
     }
 
+    /// The part of this resource nothing uses; `None` if it has no capacity
+    /// to compare with (disk I/O) or that isn't known.
+    fn unused(self, c: &Capacity) -> Option<Unused> {
+        let percent = |name, busy: f32| {
+            let idle = (100.0 - busy).clamp(0.0, 100.0);
+            Unused { name, share: idle / 100.0, value: format!("{}%", format::cpu(idle)), detail: None }
+        };
+        let memory = |name, (used, total): (u64, u64)| {
+            let free = total.saturating_sub(used);
+            (total > 0).then(|| Unused {
+                name,
+                share: (free as f64 / total as f64) as f32,
+                value: format::bytes(free),
+                detail: Some(format!("of {}", format::bytes(total))),
+            })
+        };
+        match self {
+            Self::Memory => memory("Unused memory", c.memory),
+            Self::Cpu => c.cpu.map(|busy| percent("Idle CPU", busy)),
+            Self::Disk => None,
+            Self::Gpu => c.gpu.map(|busy| percent("Idle GPU", busy)),
+            Self::GpuMemory => memory("Unused GPU memory", c.gpu_memory),
+        }
+    }
+
     fn legend(self) -> (&'static str, &'static str) {
         match self {
             Self::Cpu | Self::Gpu => ("0%", "50%"),
@@ -139,6 +168,46 @@ impl Metric {
             Self::Disk => ("1 KB/s", "100 MB/s"),
         }
     }
+}
+
+/// How much of each resource the whole system uses, for the unused tile.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Capacity {
+    /// (used, total) bytes; a total of 0 means unknown.
+    memory: (u64, u64),
+    /// Busy percentages.
+    cpu: Option<f32>,
+    /// The busiest GPU, like the per-process values.
+    gpu: Option<f32>,
+    /// Dedicated memory of all GPUs, like `Metric::GpuMemory`.
+    gpu_memory: (u64, u64),
+}
+
+impl Capacity {
+    pub fn of(snap: &Snapshot) -> Self {
+        let sys = &snap.system;
+        let gpus = &snap.perf.gpus;
+        Self {
+            memory: (sys.used_memory, sys.total_memory),
+            cpu: (snap.seq > 0).then_some(sys.cpu_percent),
+            gpu: gpus.iter().map(|g| g.util.last()).reduce(f32::max),
+            gpu_memory: (
+                gpus.iter().map(|g| g.dedicated_used.last() as u64).sum(),
+                gpus.iter().map(|g| g.dedicated_total).sum(),
+            ),
+        }
+    }
+}
+
+/// What the unused tile shows.
+#[derive(Debug, PartialEq)]
+struct Unused {
+    name: &'static str,
+    /// Of the whole resource, 0..=1.
+    share: f32,
+    value: String,
+    /// The whole it is a part of, for the tooltip.
+    detail: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -186,6 +255,8 @@ enum TileKey {
     Group(String),
     Proc(ProcKey),
     Other,
+    /// The part of the size metric's resource nothing uses.
+    Unused,
 }
 
 struct Tile {
@@ -217,7 +288,7 @@ impl Tile {
         match &self.key {
             TileKey::Group(key) => Some(RowId::Group(key.clone())),
             TileKey::Proc(key) => Some(RowId::Proc(*key)),
-            TileKey::Other => None,
+            TileKey::Other | TileKey::Unused => None,
         }
     }
 
@@ -245,6 +316,27 @@ impl Tile {
             members,
             stats,
             lines: Vec::new(),
+            labels: None,
+        }
+    }
+
+    fn unused(u: Unused) -> Tile {
+        let percent = format!("{:.0}%", u.share * 100.0);
+        let detail = match &u.detail {
+            Some(whole) => format!("{} {whole} ({percent})", u.value),
+            None => u.value.clone(),
+        };
+        let mut lines = vec![u.name.to_owned(), u.value];
+        if u.detail.is_some() {
+            lines.push(percent);
+        }
+        Tile {
+            key: TileKey::Unused,
+            name: u.name.to_owned(),
+            detail,
+            members: Vec::new(),
+            stats: Stats::default(),
+            lines,
             labels: None,
         }
     }
@@ -298,6 +390,7 @@ struct BuildKey {
     size_metric: Metric,
     color_metric: Metric,
     drill: Option<String>,
+    show_unused: bool,
     size: Vec2,
 }
 
@@ -308,6 +401,10 @@ pub struct Treemap {
     drill: Option<String>,
     zoom: Option<Zoom>,
     groups: Vec<Group>,
+    /// `None` while a filter is active: the map isn't the whole system then.
+    capacity: Option<Capacity>,
+    /// Show the unused part of the size metric's resource as a tile.
+    show_unused: bool,
     data_gen: u64,
     tiles: Vec<Tile>,
     sprites: Vec<Sprite>,
@@ -330,6 +427,8 @@ impl Default for Treemap {
             drill: None,
             zoom: None,
             groups: Vec::new(),
+            capacity: None,
+            show_unused: false,
             data_gen: 0,
             tiles: Vec::new(),
             sprites: Vec::new(),
@@ -344,9 +443,11 @@ impl Default for Treemap {
 
 impl Treemap {
     /// New groups for the current snapshot; the `ui` call that follows must
-    /// pass that same snapshot's processes.
-    pub fn set_groups(&mut self, groups: Vec<Group>) {
+    /// pass that same snapshot's processes. `capacity` is `None` when the
+    /// groups are only some of the system's (a filter is active).
+    pub fn set_groups(&mut self, groups: Vec<Group>, capacity: Option<Capacity>) {
         self.groups = groups;
+        self.capacity = capacity;
         self.data_gen += 1;
     }
 
@@ -358,6 +459,10 @@ impl Treemap {
     /// Whether either metric needs per-process GPU data.
     pub fn uses_gpu(&self) -> bool {
         self.size_metric.uses_gpu() || self.color_metric.uses_gpu()
+    }
+
+    pub fn set_show_unused(&mut self, on: bool) {
+        self.show_unused = on;
     }
 
     pub fn set_gradient(&mut self, stops: &[[u8; 3]]) {
@@ -404,7 +509,11 @@ impl Treemap {
             if rect.width() < 1.0 || rect.height() < 1.0 {
                 continue;
             }
-            let mut fill = heat_color(heat, &self.gradient);
+            // Unused capacity isn't on the heat scale.
+            let mut fill = match sprite.key {
+                TileKey::Unused => ui.visuals().widgets.inactive.bg_fill,
+                _ => heat_color(heat, &self.gradient),
+            };
             match sprite.tile {
                 None => fill = fill.gamma_multiply(1.0 - e),
                 Some(i) => {
@@ -517,6 +626,7 @@ impl Treemap {
             size_metric: self.size_metric,
             color_metric: self.color_metric,
             drill: self.drill.clone(),
+            show_unused: self.show_unused,
             size,
         };
         if self.built.as_ref() == Some(&key) {
@@ -531,19 +641,28 @@ impl Treemap {
         let e = ease(self.progress());
         let prev_order = if fresh { &[][..] } else { &self.order[..] };
         profile_scope!("treemap rebuild");
+        let bounds = Rect::from_min_size(Pos2::ZERO, size);
+        let unused = self
+            .capacity
+            .filter(|_| self.show_unused && self.drill.is_none())
+            .and_then(|c| self.size_metric.unused(&c));
+        let (apps, free) = split_unused(bounds, unused.as_ref().map_or(0.0, |u| u.share));
         let mut tiles = arrange(
             self.collect_tiles(procs),
             self.size_metric,
             prev_order,
-            size.x * size.y,
+            apps.area(),
             self.drill.is_some(),
         );
         for tile in &mut tiles {
             tile.lines = self.label_lines(tile);
         }
         let values: Vec<f32> = tiles.iter().map(|t| self.size_metric.value(&t.stats) as f32).collect();
-        let bounds = Rect::from_min_size(Pos2::ZERO, size);
-        let targets = squarify(&values, bounds);
+        let mut targets = squarify(&values, apps);
+        if let (Some(unused), Some(rect)) = (unused, free) {
+            tiles.push(Tile::unused(unused));
+            targets.push(rect);
+        }
 
         let current: HashMap<&TileKey, (Rect, f32)> = if drill_changed {
             HashMap::new()
@@ -785,6 +904,24 @@ fn stable_order<T>(items: &mut [T], value: impl Fn(&T) -> f64, prev_rank: impl F
     }
 }
 
+/// Cuts `share` (0..=1) of `bounds` off its longer side, at the right or
+/// bottom edge. Returns what is left for the apps and the piece, if it is
+/// wide enough to see.
+fn split_unused(bounds: Rect, share: f32) -> (Rect, Option<Rect>) {
+    let share = share.clamp(0.0, 1.0);
+    let wide = bounds.width() >= bounds.height();
+    let cut = if wide { bounds.width() } else { bounds.height() } * share;
+    if cut < 2.0 {
+        return (bounds, None);
+    }
+    let (apps, free) = if wide {
+        bounds.split_left_right_at_x(bounds.max.x - cut)
+    } else {
+        bounds.split_top_bottom_at_y(bounds.max.y - cut)
+    };
+    (apps, Some(free))
+}
+
 /// Maps `r` from the frame `src` into the frame `dst`.
 fn map_rect(r: Rect, src: Rect, dst: Rect) -> Option<Rect> {
     if src.width() <= 0.0 || src.height() <= 0.0 {
@@ -873,6 +1010,9 @@ fn tooltip(ui: &mut egui::Ui, tile: &Tile) {
     ui.strong(&tile.name);
     if !tile.detail.is_empty() {
         ui.label(RichText::new(&tile.detail).weak());
+    }
+    if tile.key == TileKey::Unused {
+        return;
     }
     let s = &tile.stats;
     egui::Grid::new("treemap_tooltip").num_columns(2).show(ui, |ui| {
@@ -970,6 +1110,52 @@ mod tests {
         let names: Vec<&str> = out.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["big", "mid", "Other (50)"]);
         assert_eq!(out[2].stats.working_set, 50);
+    }
+
+    #[test]
+    fn unused_share_is_cut_off_the_longer_side() {
+        let wide = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 400.0));
+        let (apps, free) = split_unused(wide, 0.25);
+        assert_eq!(apps, Rect::from_min_max(pos2(0.0, 0.0), pos2(750.0, 400.0)));
+        assert_eq!(free, Some(Rect::from_min_max(pos2(750.0, 0.0), pos2(1000.0, 400.0))));
+        let (apps, free) = split_unused(Rect::from_min_size(Pos2::ZERO, vec2(100.0, 400.0)), 0.5);
+        assert_eq!(apps.height(), 200.0);
+        assert_eq!(free.unwrap().min.y, 200.0);
+        // Nothing free, or too thin to see; and everything free.
+        assert_eq!(split_unused(wide, 0.0), (wide, None));
+        assert_eq!(split_unused(wide, 0.001), (wide, None));
+        assert_eq!(split_unused(wide, 1.0).1, Some(wide));
+    }
+
+    #[test]
+    fn unused_part_of_each_metric() {
+        const GB: u64 = 1 << 30;
+        let c = Capacity { memory: (12 * GB, 16 * GB), cpu: Some(30.0), gpu: Some(0.0), gpu_memory: (0, 0) };
+        let share = |m: Metric| m.unused(&c).map(|u| u.share);
+        assert_eq!(share(Metric::Memory), Some(0.25));
+        assert_eq!(share(Metric::Cpu), Some(0.7));
+        assert_eq!(share(Metric::Gpu), Some(1.0));
+        assert_eq!(share(Metric::GpuMemory), None, "unknown size");
+        assert_eq!(share(Metric::Disk), None, "no capacity");
+        assert_eq!(Metric::Cpu.unused(&Capacity::default()), None, "nothing sampled yet");
+    }
+
+    #[test]
+    fn unused_tile_needs_the_setting_and_the_whole_system() {
+        let capacity = Capacity { memory: (3, 4), ..Default::default() };
+        let size = vec2(400.0, 100.0);
+        let has_unused = |map: &mut Treemap| {
+            map.rebuild(size, &[]);
+            map.tiles.iter().any(|t| t.key == TileKey::Unused)
+        };
+        let mut map = Treemap::default();
+        map.set_groups(Vec::new(), Some(capacity));
+        assert!(!has_unused(&mut map), "off by default");
+        map.set_show_unused(true);
+        assert!(has_unused(&mut map), "takes effect without new data");
+        assert_eq!(map.sprites.last().unwrap().to, Rect::from_min_max(pos2(300.0, 0.0), pos2(400.0, 100.0)));
+        map.set_groups(Vec::new(), None);
+        assert!(!has_unused(&mut map), "filtered");
     }
 
     #[test]

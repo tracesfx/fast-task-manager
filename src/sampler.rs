@@ -11,6 +11,8 @@
 //!
 //! Per-process GPU (PDH) and network (ETW trace) data are collected only
 //! while a column showing them is visible (`Demand::gpu` / `Demand::net`).
+//! System-wide GPU use is cheaper but still PDH, so it has its own switch
+//! (`Demand::gpu_totals`).
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -69,6 +71,8 @@ pub struct Demand {
     pub services_live: bool,
     /// Per-process GPU use (a GPU column is visible). Implies `processes`.
     pub gpu: bool,
+    /// System-wide GPU use and memory (the totals bar's GPU graphs).
+    pub gpu_totals: bool,
     /// Per-process network traffic (a network column is visible and the
     /// app is elevated). Implies `processes`.
     pub net: bool,
@@ -429,7 +433,9 @@ impl<S: ProcessSource> Sampler<S> {
 
         if record {
             let gpu = demand.gpu.then_some(&mut self.gpu);
-            self.last_perf = Arc::new(self.perf.update(&self.raw.system, &processes, demand.performance, gpu));
+            let gpu_totals = demand.performance || demand.gpu_totals;
+            self.last_perf =
+                Arc::new(self.perf.update(&self.raw.system, &processes, demand.performance, gpu_totals, gpu));
             if demand.gpu {
                 for p in &mut processes {
                     p.gpu = Some(self.gpu.get(&p.pid).cloned().unwrap_or_default());

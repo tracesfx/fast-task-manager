@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::model::Snapshot;
+use crate::perf::gpu::GpuPerf;
 use crate::view;
 
 pub const WINDOW: Duration = Duration::from_secs(300);
@@ -29,6 +30,9 @@ pub const WINDOW: Duration = Duration::from_secs(300);
 const EXITED_KEEP: Duration = Duration::from_secs(60);
 /// Top CPU consumers remembered per sample.
 pub const TOP_N: usize = 5;
+/// An adapter with at least this much dedicated memory has its own VRAM;
+/// integrated GPUs reserve little or none and work out of shared memory.
+const OWN_VRAM: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct TopApp {
@@ -36,6 +40,32 @@ pub struct TopApp {
     pub key: Arc<str>,
     pub name: Arc<str>,
     pub cpu_percent: f32,
+}
+
+/// GPU memory in use, summed over the adapters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuMemory {
+    pub used: u64,
+    pub total: u64,
+    /// Counts shared memory (system RAM) too: no adapter has its own VRAM.
+    pub shared: bool,
+}
+
+impl GpuMemory {
+    /// `None` without a GPU, or if its memory size is unknown.
+    fn of(gpus: &[GpuPerf]) -> Option<Self> {
+        let shared = !gpus.iter().any(|g| g.dedicated_total >= OWN_VRAM);
+        let mut m = Self { shared, ..Self::default() };
+        for g in gpus {
+            m.used += g.dedicated_used.last() as u64;
+            m.total += g.dedicated_total;
+            if shared {
+                m.used += g.shared_used.last() as u64;
+                m.total += g.shared_total;
+            }
+        }
+        (m.total > 0).then_some(m)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -47,8 +77,9 @@ pub struct SystemPoint {
     pub disk_read_per_sec: u64,
     pub disk_write_per_sec: u64,
     /// Busiest GPU engine; `None` while the GPU counters aren't collected
-    /// (the Performance page or a GPU column isn't shown).
+    /// (nothing shows GPU data) or there is no GPU.
     pub gpu_percent: Option<f32>,
+    pub gpu_memory: Option<GpuMemory>,
     /// Busiest app groups at this moment, busiest first.
     pub top: Box<[TopApp]>,
 }
@@ -88,6 +119,7 @@ pub struct Sample {
     disk_read_per_sec: u64,
     disk_write_per_sec: u64,
     gpu_percent: Option<f32>,
+    gpu_memory: Option<GpuMemory>,
     /// (group key, display name, point), in no particular order.
     groups: Vec<(Arc<str>, Arc<str>, GroupPoint)>,
 }
@@ -123,6 +155,7 @@ impl Sample {
             disk_read_per_sec: disks.iter().map(|d| d.read.last() as u64).sum(),
             disk_write_per_sec: disks.iter().map(|d| d.write.last() as u64).sum(),
             gpu_percent: (!gpus.is_empty()).then(|| gpus.iter().map(|g| g.util.last()).fold(0.0, f32::max)),
+            gpu_memory: GpuMemory::of(gpus),
             groups: groups
                 .into_iter()
                 .map(|(key, name, cpu, mem)| {
@@ -226,6 +259,7 @@ impl History {
             disk_read_per_sec: sample.disk_read_per_sec,
             disk_write_per_sec: sample.disk_write_per_sec,
             gpu_percent: sample.gpu_percent,
+            gpu_memory: sample.gpu_memory,
             top: top
                 .into_iter()
                 .filter_map(|(_, names, cpu_percent)| {
@@ -320,6 +354,23 @@ mod tests {
         let top: Vec<&str> = s.top.iter().map(|t| &*t.name).collect();
         // Idle groups are not "top consumers".
         assert_eq!(top, vec!["a.exe", "b.exe"]);
+    }
+
+    #[test]
+    fn gpu_memory_is_vram_or_shared() {
+        let gpu = |dedicated: (u64, u64), shared: (u64, u64)| {
+            let mut g = GpuPerf { dedicated_total: dedicated.1 << 20, shared_total: shared.1 << 20, ..Default::default() };
+            g.dedicated_used.push((dedicated.0 << 20) as f32);
+            g.shared_used.push((shared.0 << 20) as f32);
+            g
+        };
+        let of = |gpus: &[GpuPerf]| GpuMemory::of(gpus).map(|m| (m.used >> 20, m.total >> 20, m.shared));
+        let integrated = || gpu((64, 128), (1024, 8192));
+        assert_eq!(of(&[]), None);
+        assert_eq!(of(&[gpu((0, 0), (0, 0))]), None);
+        assert_eq!(of(&[integrated()]), Some((1088, 8320, true)));
+        // A card with its own VRAM: shared memory isn't counted.
+        assert_eq!(of(&[integrated(), gpu((2048, 8192), (100, 16384))]), Some((2112, 8320, false)));
     }
 
     #[test]

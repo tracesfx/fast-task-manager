@@ -6,9 +6,10 @@
 //! Memory" per-process memory, for the GPU columns.
 //!
 //! PDH is comparatively expensive (it walks every process's engine
-//! instances), so a `GpuCollector` only exists while the Performance page or
-//! a GPU column is visible, and the per-process memory counters are only in
-//! its query while a GPU column is.
+//! instances), so a `GpuCollector` only exists while something shows GPU data
+//! (the Performance page, the totals bar's graphs, a GPU column or treemap),
+//! and the per-process memory counters are only in its query while
+//! per-process data is wanted.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ptr;

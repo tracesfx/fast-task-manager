@@ -6,7 +6,8 @@
 //! clock, so a graph only changes when a snapshot arrives and never needs a
 //! repaint of its own. Hovering snaps to the nearest sample.
 
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Mesh, Rect, Sense, Shape, Stroke, Vec2};
+use eframe::egui::{self, pos2, vec2, Color32, FontId, Mesh, Rect, Sense, Shape, Stroke, Vec2};
+use eframe::epaint::text::{LayoutJob, TextFormat, TextWrapping};
 use egui_plot::{Line, Plot, PlotBounds, PlotPoint, PlotPoints, Points, VLine};
 
 use crate::format;
@@ -16,8 +17,15 @@ pub const CPU_COLOR: Color32 = Color32::from_rgb(80, 160, 255);
 pub const MEM_COLOR: Color32 = Color32::from_rgb(180, 120, 255);
 pub const DISK_COLOR: Color32 = Color32::from_rgb(90, 200, 120);
 pub const GPU_COLOR: Color32 = Color32::from_rgb(240, 160, 60);
+pub const GPU_MEM_COLOR: Color32 = Color32::from_rgb(235, 110, 150);
 
-const SMALL: Vec2 = vec2(200.0, 44.0);
+/// Size range of the totals bar's graphs, which share the width they get.
+const SMALL_WIDTH: std::ops::RangeInclusive<f32> = 96.0..=200.0;
+const SMALL_HEIGHT: f32 = 44.0;
+/// Below this width the disk caption shows one total instead of R and W.
+const WIDE: f32 = 185.0;
+/// Below this width memory captions leave out the total (the tooltip has it).
+const MEDIUM: f32 = 160.0;
 const MIB: f64 = 1024.0 * 1024.0;
 
 fn window() -> f64 {
@@ -90,15 +98,24 @@ fn ago(secs: f64) -> String {
     }
 }
 
-/// Paints `text` in the top-left corner of a small plot.
+/// Paints `text` in the top-left corner of a small plot, cut off with "…" at
+/// the plot's edge.
 fn caption(ui: &egui::Ui, rect: Rect, text: String) {
-    ui.painter().text(
-        rect.left_top() + vec2(4.0, 2.0),
-        Align2::LEFT_TOP,
-        text,
-        FontId::proportional(12.0),
-        ui.visuals().strong_text_color(),
-    );
+    let color = ui.visuals().strong_text_color();
+    let mut job = LayoutJob::single_section(text, TextFormat::simple(FontId::proportional(12.0), color));
+    job.wrap = TextWrapping::truncate_at_width(rect.width() - 4.0);
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(rect.left_top() + vec2(4.0, 2.0), galley, color);
+}
+
+/// "RAM 13.5 GB / 31.8 GB", or without the total on a narrow graph.
+fn used_caption(name: &str, used: u64, total: u64, width: f32) -> String {
+    let used = format::bytes(used);
+    if width < MEDIUM {
+        format!("{name} {used}")
+    } else {
+        format!("{name} {used} / {}", format::bytes(total))
+    }
 }
 
 /// Points of one system series, relative to the newest sample.
@@ -107,48 +124,52 @@ fn system_series(h: &History, value: impl Fn(&SystemPoint) -> f64) -> Vec<PlotPo
     h.system().iter().map(|p| PlotPoint::new(p.t - now, value(p))).collect()
 }
 
-/// The small graphs of the totals bar: total CPU, RAM, disk I/O and (while
-/// the GPU counters run) GPU.
-pub fn totals(ui: &mut egui::Ui, h: &History, total_memory: u64) {
+/// The small graphs of the totals bar: total CPU, RAM, disk I/O and, with
+/// `gpu`, GPU use and GPU memory once there is data (never without a GPU).
+/// They share `width` points.
+pub fn totals(ui: &mut egui::Ui, h: &History, total_memory: u64, gpu: bool, width: f32) {
     profile_scope!("totals graphs");
     let Some(last) = h.system().back() else {
         return;
     };
     let now = h.now();
+    let gpu_percent = last.gpu_percent.filter(|_| gpu);
+    let gpu_memory = last.gpu_memory.filter(|_| gpu);
+    let count = 3 + usize::from(gpu_percent.is_some()) + usize::from(gpu_memory.is_some());
+    let each = width / count as f32 - ui.spacing().item_spacing.x;
+    let small = vec2(each.clamp(*SMALL_WIDTH.start(), *SMALL_WIDTH.end()).floor(), SMALL_HEIGHT);
 
     // CPU: hovering shows the busiest apps at that moment.
     let points = system_series(h, |p| f64::from(p.cpu_percent));
-    let (response, hovered) = plot(ui, "total_cpu", &points, 100.0, CPU_COLOR, SMALL, None);
+    let (response, hovered) = plot(ui, "total_cpu", &points, 100.0, CPU_COLOR, small, None);
     caption(ui, response.rect, format!("CPU {:.1}%", last.cpu_percent));
     if let Some(p) = hovered.and_then(|i| h.system().get(i)) {
         response.on_hover_ui_at_pointer(|ui| top_apps_tooltip(ui, p, now));
     }
 
     let points = system_series(h, |p| p.used_memory as f64);
-    let (response, hovered) = plot(ui, "total_ram", &points, total_memory.max(1) as f64, MEM_COLOR, SMALL, None);
-    caption(
-        ui,
-        response.rect,
-        format!("RAM {} / {}", format::bytes(last.used_memory), format::bytes(total_memory)),
-    );
+    let (response, hovered) = plot(ui, "total_ram", &points, total_memory.max(1) as f64, MEM_COLOR, small, None);
+    caption(ui, response.rect, used_caption("RAM", last.used_memory, total_memory, small.x));
     if let Some(p) = hovered.and_then(|i| h.system().get(i)) {
-        response.on_hover_text_at_pointer(format!("{}\n{}", ago(now - p.t), format::bytes(p.used_memory)));
+        response.on_hover_text_at_pointer(format!(
+            "{}\n{} of {}",
+            ago(now - p.t),
+            format::bytes(p.used_memory),
+            format::bytes(total_memory)
+        ));
     }
 
     let io = |p: &SystemPoint| (p.disk_read_per_sec + p.disk_write_per_sec) as f64;
     let points = system_series(h, io);
     // Autoscaled, with a floor so an idle disk doesn't look busy.
     let peak = points.iter().map(|p| p.y).fold(0.0, f64::max);
-    let (response, hovered) = plot(ui, "total_disk", &points, (peak * 1.1).max(MIB), DISK_COLOR, SMALL, None);
-    caption(
-        ui,
-        response.rect,
-        format!(
-            "Disk R {} · W {}",
-            format::rate(last.disk_read_per_sec),
-            format::rate(last.disk_write_per_sec)
-        ),
-    );
+    let (response, hovered) = plot(ui, "total_disk", &points, (peak * 1.1).max(MIB), DISK_COLOR, small, None);
+    let text = if small.x >= WIDE {
+        format!("Disk R {} · W {}", format::rate(last.disk_read_per_sec), format::rate(last.disk_write_per_sec))
+    } else {
+        format!("Disk {}", format::rate(last.disk_read_per_sec + last.disk_write_per_sec))
+    };
+    caption(ui, response.rect, text);
     if let Some(p) = hovered.and_then(|i| h.system().get(i)) {
         response.on_hover_text_at_pointer(format!(
             "{}\nRead {}\nWrite {}",
@@ -158,14 +179,27 @@ pub fn totals(ui: &mut egui::Ui, h: &History, total_memory: u64) {
         ));
     }
 
-    if let Some(gpu) = last.gpu_percent {
+    if let Some(gpu) = gpu_percent {
         // Points from before the counters started count as 0.
         let points = system_series(h, |p| f64::from(p.gpu_percent.unwrap_or(0.0)));
-        let (response, hovered) = plot(ui, "total_gpu", &points, 100.0, GPU_COLOR, SMALL, None);
+        let (response, hovered) = plot(ui, "total_gpu", &points, 100.0, GPU_COLOR, small, None);
         caption(ui, response.rect, format!("GPU {gpu:.1}%"));
         if let Some(p) = hovered.and_then(|i| h.system().get(i)) {
             let value = p.gpu_percent.map_or("not measured".to_owned(), |g| format!("{g:.1}%"));
             response.on_hover_text_at_pointer(format!("{}\nGPU {value}", ago(now - p.t)));
+        }
+    }
+
+    if let Some(mem) = gpu_memory {
+        let points = system_series(h, |p| p.gpu_memory.map_or(0.0, |m| m.used as f64));
+        let (response, hovered) = plot(ui, "total_gpu_mem", &points, mem.total as f64, GPU_MEM_COLOR, small, None);
+        caption(ui, response.rect, used_caption("GPU mem", mem.used, mem.total, small.x));
+        if let Some(p) = hovered.and_then(|i| h.system().get(i)) {
+            let value = p.gpu_memory.map_or("not measured".to_owned(), |m| {
+                let kind = if m.shared { "dedicated + shared" } else { "dedicated" };
+                format!("{} of {} ({kind})", format::bytes(m.used), format::bytes(m.total))
+            });
+            response.on_hover_text_at_pointer(format!("{}\nGPU memory {value}", ago(now - p.t)));
         }
     }
 }

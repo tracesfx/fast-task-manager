@@ -5,8 +5,8 @@
 //! every snapshot. CPU, memory, disk and network history is collected on
 //! every sample, even while the page is hidden, so the graphs are already
 //! full when it opens (a handful of cheap syscalls per sample). GPU counters
-//! go through PDH, which is far heavier, so they run only while the page is
-//! visible (or a per-process GPU column is).
+//! go through PDH, which is far heavier, so they run only while something
+//! shows them: the page, the totals bar's GPU graphs, or per-process GPU use.
 
 pub mod disks;
 pub mod gpu;
@@ -109,13 +109,15 @@ impl PerfCollector {
     }
 
     /// Records one sample. `processes` may be empty when process data wasn't
-    /// sampled; `visible` is whether the Performance page is shown. With
-    /// `proc_gpu`, each process's GPU use is written into it.
+    /// sampled; `visible` is whether the Performance page is shown. The GPUs
+    /// are sampled if `gpu`, and with `proc_gpu`, which also gets each
+    /// process's GPU use.
     pub fn update(
         &mut self,
         sys: &SystemTotals,
         processes: &[ProcessInfo],
         visible: bool,
+        gpu: bool,
         proc_gpu: Option<&mut HashMap<u32, ProcGpu>>,
     ) -> PerfData {
         self.samples += 1;
@@ -153,14 +155,10 @@ impl PerfCollector {
         self.disks.sample(&mut self.data.disks, rediscover);
         self.nets.sample(&mut self.data.nets, rediscover);
 
-        if visible || proc_gpu.is_some() {
+        if gpu || proc_gpu.is_some() {
             self.gpu
                 .get_or_insert_with(gpu::GpuCollector::new)
                 .sample(&mut self.data.gpus, proc_gpu);
-            if !visible {
-                // Only the per-process numbers were wanted.
-                self.data.gpus.clear();
-            }
         } else if self.gpu.take().is_some() {
             // Its history stops; drop it so the page doesn't show stale data.
             self.data.gpus.clear();

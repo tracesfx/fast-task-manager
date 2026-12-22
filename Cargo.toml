@@ -1,6 +1,6 @@
 [package]
 name = "fast-task-manager"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "A fast, lightweight task manager for Windows"
 
@@ -64,6 +64,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# The exe's icon (build.rs).
+[build-dependencies]
+embed-resource = "3"
 
 [features]
 # `cargo run --release --features puffin`, then connect `puffin_viewer` to

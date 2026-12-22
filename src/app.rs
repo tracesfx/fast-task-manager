@@ -45,6 +45,9 @@ use crate::treemap::Metric;
 
 const DEFAULT_SIZE: egui::Vec2 = egui::vec2(1200.0, 720.0);
 const COMPACT_SIZE: egui::Vec2 = egui::vec2(320.0, 300.0);
+/// Kept free of graphs in the totals bar, for the counts and the refresh
+/// interval.
+const TOTALS_TEXT_WIDTH: f32 = 470.0;
 
 struct RunDialog {
     command: String,
@@ -62,6 +65,7 @@ struct Applied {
     on_top: Option<bool>,
     treemap: Option<(Metric, Metric)>,
     gradient: Option<Vec<[u8; 3]>>,
+    unused: Option<bool>,
 }
 
 pub struct TaskManagerApp {
@@ -211,6 +215,7 @@ impl TaskManagerApp {
             extras: v(Pane::Details) && self.details.wants(Source::Extras),
             gpu: (v(Pane::Details) && self.details.wants(Source::Gpu))
                 || self.processes.wants_gpu(columns, v(Pane::Processes), v(Pane::Treemap)),
+            gpu_totals: self.settings.totals_bar && self.settings.gpu_graphs,
             // Starting a trace session needs admin; without it the column
             // header offers a restart instead.
             net: self.elevated && (table_net || (v(Pane::Details) && self.details.wants(Source::Net))),
@@ -337,6 +342,11 @@ impl TaskManagerApp {
             a.gradient = Some(s.gradient.clone());
             changed = true;
         }
+        if a.unused != Some(s.treemap_unused) {
+            self.processes.treemap.set_show_unused(s.treemap_unused);
+            a.unused = Some(s.treemap_unused);
+            changed = true;
+        }
 
         if !s.hotkey {
             self.hotkey = None;
@@ -435,7 +445,8 @@ impl TaskManagerApp {
         let snap = &self.snapshot;
         let sys = &snap.system;
         ui.horizontal(|ui| {
-            graphs::totals(ui, history, sys.total_memory);
+            let width = ui.available_width() - TOTALS_TEXT_WIDTH;
+            graphs::totals(ui, history, sys.total_memory, self.settings.gpu_graphs, width);
             ui.separator();
             ui.vertical(|ui| {
                 if sys.threads > 0 {
