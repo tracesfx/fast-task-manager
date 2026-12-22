@@ -318,8 +318,8 @@ leaving it restores the size (`compact_restore`). See `PLAN.md` for the phased r
   logic unit-tested on Linux, but not yet run on a real machine: check pane drawing
   (panels inside panes), the presets, floating windows and the hotkey by eye. Frame
   rates with several panes visible are unmeasured (`FTM_FRAMES`).
-- The totals bar's GPU graph appears only while the GPU counters run (Performance pane
-  visible); total VRAM isn't in the totals bar.
+- v0.3.0's GPU graphs keep the PDH GPU counters running while the totals bar is shown; that
+  cost isn't measured on a machine with a GPU yet (`--bench` includes it, CI has no GPU).
 - Measured release (phase 7, 295 processes, 1 s): headless sampler + views 0.73% of one
   core, 17 MB WS / 3 MB private. GUI idle on Processes 3–8% of one core, 155 MB WS /
   88 MB private — the GL driver, not our heap. The 50 MB goal needs another renderer:
