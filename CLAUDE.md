@@ -72,7 +72,7 @@ saved to `layout.ron`. Each page in `src/pages/` draws into the `Ui` its pane ge
 shell calls pages' `on_show`/`on_hide` on visibility changes and sends the sampler a new
 `Demand` built from the visible panes, the processes table's columns, the treemap's
 metrics and Details' columns. Keyboard shortcuts (Delete, Backspace, Ctrl+F) go to the
-pane in the focused leaf (`keys` flag on Processes / Details / Disk). Cross-pane
+pane in the focused leaf (`keys` flags on Processes / Treemap / Details / Disk). Cross-pane
 requests are `pages::Nav` (Go to details/services, App details, toggle a pane). Ctrl+Tab
 cycles the focused leaf's tabs. Compact shrinks the window and sets always-on-top;
 leaving it restores the size (`compact_restore`). See `PLAN.md` for the phased roadmap.
@@ -173,7 +173,9 @@ leaving it restores the size (`compact_restore`). See `PLAN.md` for the phased r
   while filtering, or when drilled in. Layout order is stable: previous order, and a tile
   only overtakes its predecessor when `REORDER_RATIO`× bigger. Double-click a group
   drills into its processes (breadcrumb / Backspace / mouse-back to return). Clicking
-  a tile selects the `RowId` and scrolls the table to it.
+  a tile selects the `RowId` and scrolls the table to it. Right-click opens the table's
+  context menu for the tile (target kept by `RowId`, since tiles move; none on "Other" or
+  unused); Delete ends the selection if it has a tile on the map.
 - `src/pages/performance.rs` — Performance page: device rail with sparklines (CPU,
   Memory, Disk N, adapters, GPU N), graphs drawn as egui meshes/lines (newest at the
   right, `HISTORY` slots), CPU overall / per-logical-processor toggle, details grids.

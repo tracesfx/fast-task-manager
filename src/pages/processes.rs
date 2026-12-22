@@ -52,6 +52,9 @@ pub struct ProcessesPage {
     /// Scroll the table to the selection on the next frame.
     scroll_to_selected: bool,
     pub treemap: Treemap,
+    /// What the treemap's context menu was opened on: tiles move while it is
+    /// open.
+    treemap_menu: Option<RowId>,
     /// Group key of the app shown in App details.
     pub detail: Option<String>,
     /// App details' processes (indices, busiest first) for (snapshot seq,
@@ -63,6 +66,8 @@ pub struct ProcessesPage {
     pub nav: Option<Nav>,
     /// Set by the shell: the table pane gets the keyboard (Delete, Ctrl+F).
     pub keys: bool,
+    /// Set by the shell: the treemap pane gets the keyboard (Delete).
+    pub treemap_keys: bool,
     notifier: Notifier,
     refresher: Refresher,
     ctx: egui::Context,
@@ -80,11 +85,13 @@ impl ProcessesPage {
             selected: None,
             scroll_to_selected: false,
             treemap: Treemap::default(),
+            treemap_menu: None,
             detail: None,
             detail_members: None,
             elevated,
             nav: None,
             keys: true,
+            treemap_keys: false,
             notifier,
             refresher,
         }
@@ -515,33 +522,30 @@ impl ProcessesPage {
                 *action = Some(UiAction::Select(id.clone()));
             }
         }
-        response.context_menu(|ui| self.context_menu(ui, row, m.exe, action));
+        response.context_menu(|ui| {
+            let (members, tree) = match &row.kind {
+                RowKind::Group(g) => (self.view.groups[*g].members.as_slice(), None),
+                RowKind::Process(i) => (std::slice::from_ref(i), Some(*i)),
+                RowKind::Section(..) => return,
+            };
+            self.context_menu(ui, members, tree, action);
+        });
     }
 
-    fn context_menu(
-        &self,
-        ui: &mut egui::Ui,
-        row: &Row,
-        exe: Option<&std::path::Path>,
-        action: &mut Option<UiAction>,
-    ) {
+    /// The menu of a table row or treemap tile standing for `members` (all of
+    /// one app). `tree`: a table row's process, which can be ended with its
+    /// children in Tree mode.
+    fn context_menu(&self, ui: &mut egui::Ui, members: &[usize], tree: Option<usize>, action: &mut Option<UiAction>) {
         let procs = &self.snapshot.processes;
-        let targets: Vec<ProcTarget> = match row.kind {
-            RowKind::Group(g) => self.view.groups[g]
-                .members
-                .iter()
-                .map(|&i| ProcTarget::of(&procs[i]))
-                .collect(),
-            RowKind::Process(i) => vec![ProcTarget::of(&procs[i])],
-            RowKind::Section(..) => Vec::new(),
+        let Some(&first) = members.first() else {
+            // Everything it was opened on has exited.
+            ui.close_menu();
+            return;
         };
-        if !targets.is_empty() && ui.button("App details").on_hover_text("This app's last 5 minutes and its processes").clicked() {
-            let key = match row.kind {
-                RowKind::Group(g) => self.view.groups[g].key.clone(),
-                RowKind::Process(i) => view::group_key(&procs[i]),
-                RowKind::Section(..) => String::new(),
-            };
-            *action = Some(UiAction::Nav(Nav::AppDetails(key)));
+        let exe = members.iter().find_map(|&i| procs[i].exe.as_deref());
+        let targets: Vec<ProcTarget> = members.iter().map(|&i| ProcTarget::of(&procs[i])).collect();
+        if ui.button("App details").on_hover_text("This app's last 5 minutes and its processes").clicked() {
+            *action = Some(UiAction::Nav(Nav::AppDetails(view::group_key(&procs[first]))));
             ui.close_menu();
         }
         let mut run = |ui: &mut egui::Ui, request: Request| {
@@ -561,7 +565,7 @@ impl ProcessesPage {
         }
 
         // Tree mode: a process with children can be ended with its subtree.
-        if let RowKind::Process(i) = row.kind {
+        if let Some(i) = tree {
             let subtree = self.view.subtree(i);
             if subtree.len() > 1
                 && ui
@@ -573,14 +577,10 @@ impl ProcessesPage {
             }
         }
 
-        // On if every process of the row is in Efficiency mode.
-        let efficient = match row.kind {
-            RowKind::Group(g) => self.view.groups[g].members.iter().all(|&i| procs[i].efficiency),
-            RowKind::Process(i) => procs[i].efficiency,
-            RowKind::Section(..) => false,
-        };
+        // On if every process is in Efficiency mode.
+        let efficient = members.iter().all(|&i| procs[i].efficiency);
         let label = format!("{} {}", if efficient { "✔" } else { "🍃" }, actions::efficiency_label());
-        if !targets.is_empty() && ui.button(label).clicked() {
+        if ui.button(label).clicked() {
             run(ui, Request::Efficiency(targets.clone(), !efficient));
         }
 
@@ -598,13 +598,9 @@ impl ProcessesPage {
             run(ui, Request::OpenLocation(exe.to_path_buf()));
         }
 
-        // Single-process rows can jump to the Details / Services pages.
-        let single = match row.kind {
-            RowKind::Process(i) => Some(&procs[i]),
-            RowKind::Group(g) if self.view.groups[g].members.len() == 1 => Some(&procs[self.view.groups[g].members[0]]),
-            _ => None,
-        };
-        if let Some(p) = single {
+        // A single process can be shown on the Details / Services pages.
+        if let [i] = members {
+            let p = &procs[*i];
             ui.separator();
             if ui.button("Go to details").clicked() {
                 *action = Some(UiAction::Nav(Nav::Details(p.pid)));
@@ -636,9 +632,14 @@ impl ProcessesPage {
             self.apply(action);
         }
 
-        // Delete ends the selection, unless a text field has focus.
-        let ctx = ui.ctx();
-        if self.keys && ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+        if self.keys {
+            self.delete_key(ui.ctx());
+        }
+    }
+
+    /// Delete ends the selection, unless a text field has focus.
+    fn delete_key(&self, ctx: &egui::Context) {
+        if ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
             let targets = self.selected_targets();
             if !targets.is_empty() {
                 self.run(Request::End(targets));
@@ -649,8 +650,32 @@ impl ProcessesPage {
     /// The Treemap pane.
     pub fn treemap_ui(&mut self, ui: &mut egui::Ui) {
         let snapshot = Arc::clone(&self.snapshot);
-        if let Some(id) = self.treemap.ui(ui, &snapshot.processes, self.selected.as_ref()) {
-            self.apply(UiAction::Reveal(id));
+        let out = self.treemap.ui(ui, &snapshot.processes, self.selected.as_ref());
+        // Not for a selection made elsewhere that has no tile here (filtered
+        // out, or another app's processes are shown).
+        if self.treemap_keys && self.treemap.shows_selection() {
+            self.delete_key(ui.ctx());
+        }
+
+        if out.response.secondary_clicked() {
+            self.treemap_menu = out.picked.clone();
+        }
+        let mut action = out.picked.map(UiAction::Reveal);
+        if let Some(target) = &self.treemap_menu {
+            out.response.context_menu(|ui| {
+                let one;
+                let members = match target {
+                    RowId::Group(key) => self.treemap.group_members(key),
+                    RowId::Proc(key) => {
+                        one = snapshot.processes.iter().position(|p| ProcKey::of(p) == *key);
+                        one.as_slice()
+                    }
+                };
+                self.context_menu(ui, members, None, &mut action);
+            });
+        }
+        if let Some(action) = action {
+            self.apply(action);
         }
     }
 

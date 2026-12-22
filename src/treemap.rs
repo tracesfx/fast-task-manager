@@ -394,6 +394,14 @@ struct BuildKey {
     size: Vec2,
 }
 
+/// What `Treemap::ui` drew and what the user did on it.
+pub struct TreemapOutput {
+    pub response: egui::Response,
+    /// The app or process whose tile was clicked with either button; `None`
+    /// for a click on "Other" or the unused tile.
+    pub picked: Option<RowId>,
+}
+
 pub struct Treemap {
     size_metric: Metric,
     color_metric: Metric,
@@ -469,8 +477,18 @@ impl Treemap {
         self.gradient = to_colors(stops);
     }
 
-    /// Draws the map. Returns the row the user clicked, if any.
-    pub fn ui(&mut self, ui: &mut egui::Ui, procs: &[ProcessInfo], selected: Option<&RowId>) -> Option<RowId> {
+    /// The current snapshot's processes in the app group `key`.
+    pub fn group_members(&self, key: &str) -> &[usize] {
+        self.groups.iter().find(|g| g.key == key).map_or(&[], |g| &g.members)
+    }
+
+    /// Whether the selection had a tile on the map when it was last drawn.
+    pub fn shows_selection(&self) -> bool {
+        !self.outlined.is_empty()
+    }
+
+    /// Draws the map.
+    pub fn ui(&mut self, ui: &mut egui::Ui, procs: &[ProcessInfo], selected: Option<&RowId>) -> TreemapOutput {
         profile_scope!("treemap");
         self.header(ui, procs);
         let size = ui.available_size().max(vec2(1.0, 1.0));
@@ -545,25 +563,26 @@ impl Treemap {
             ui.ctx().request_repaint();
         }
 
-        let (i, rect) = hovered?;
+        let Some((i, rect)) = hovered else {
+            return TreemapOutput { response, picked: None };
+        };
         painter.rect_stroke(
             rect.shrink(0.5),
             2.0,
             Stroke::new(1.5_f32, Color32::from_white_alpha(200)),
             StrokeKind::Inside,
         );
-        let mut picked = None;
-        if response.clicked() {
-            picked = self.tiles[i].row_id();
-        }
+        let picked = (response.clicked() || response.secondary_clicked())
+            .then(|| self.tiles[i].row_id())
+            .flatten();
         if let (true, TileKey::Group(key)) = (response.double_clicked(), &self.tiles[i].key) {
             self.drill = Some(key.clone());
             self.zoom = Some(Zoom::In(rect.translate(-origin)));
             ui.ctx().request_repaint();
         }
         let tile = &self.tiles[i];
-        response.on_hover_ui_at_pointer(|ui| tooltip(ui, tile));
-        picked
+        let response = response.on_hover_ui_at_pointer(|ui| tooltip(ui, tile));
+        TreemapOutput { response, picked }
     }
 
     fn drill_out(&mut self) {
@@ -1156,6 +1175,43 @@ mod tests {
         assert_eq!(map.sprites.last().unwrap().to, Rect::from_min_max(pos2(300.0, 0.0), pos2(400.0, 100.0)));
         map.set_groups(Vec::new(), None);
         assert!(!has_unused(&mut map), "filtered");
+    }
+
+    #[test]
+    fn either_button_picks_an_app_tile_but_not_the_unused_one() {
+        let procs = [ProcessInfo { pid: 7, name: "a.exe".into(), working_set: 100, ..Default::default() }];
+        let snap = Snapshot { processes: Arc::new(procs.to_vec()), ..Default::default() };
+        let groups = crate::view::ViewState::default().app_groups(&snap);
+        let app = RowId::Group(groups[0].key.clone());
+        let mut map = Treemap::default();
+        map.set_show_unused(true);
+        map.set_groups(groups, Some(Capacity { memory: (1, 2), ..Default::default() }));
+        assert_eq!(map.group_members("name:a.exe"), [0]);
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0));
+        let mut frame = |events: Vec<egui::Event>, selected: Option<&RowId>| {
+            let mut out = None;
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| out = Some(map.ui(ui, &procs, selected)));
+            });
+            (out.unwrap().picked, map.shows_selection())
+        };
+        let mut click = |pos: Pos2, button: PointerButton| {
+            let press = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+            frame(vec![egui::Event::PointerMoved(pos)], None);
+            frame(vec![press(true)], None);
+            frame(vec![press(false)], None).0
+        };
+        // The app has the left half, unused memory the right.
+        for button in [PointerButton::Primary, PointerButton::Secondary] {
+            assert_eq!(click(pos2(100.0, 200.0), button), Some(app.clone()));
+            assert_eq!(click(pos2(700.0, 200.0), button), None);
+        }
+        assert!(!frame(Vec::new(), None).1);
+        assert!(frame(Vec::new(), Some(&app)).1);
+        assert!(!frame(Vec::new(), Some(&RowId::Group("gone".into()))).1);
     }
 
     #[test]

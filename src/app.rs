@@ -612,7 +612,10 @@ impl TabViewer for Panes<'_> {
                 app.processes
                     .table_ui(ui, &mut app.settings.columns, self.history, self.treemap_open);
             }
-            Pane::Treemap => app.processes.treemap_ui(ui),
+            Pane::Treemap => {
+                app.processes.treemap_keys = self.keys == Some(Pane::Treemap);
+                app.processes.treemap_ui(ui);
+            }
             Pane::AppDetails => app.processes.details_ui(ui, self.history),
             Pane::TopApps => self.navs.extend(top_apps::ui(ui, &snapshot, self.history)),
             Pane::Performance => app.performance.ui(ui, &snapshot),
